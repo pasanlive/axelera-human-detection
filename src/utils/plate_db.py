@@ -25,12 +25,16 @@ class PlateDatabase:
         self,
         db_path: str = "data/plate_db.json",
         max_events: int = 5000,
+        max_unique_plates: int = 5000,
         flush_interval_s: float = 5.0,
     ):
         self.db_path = db_path
         self.max_events = max_events
+        self.max_unique_plates = max(100, int(max_unique_plates))
         self.flush_interval_s = flush_interval_s
         self._lock = threading.RLock()
+        self._save_io_lock = threading.Lock()
+        self._save_in_progress = False
 
         # In-memory registries
         self.unique_plates: Dict[str, Dict[str, Any]] = {}
@@ -44,6 +48,20 @@ class PlateDatabase:
 
         self.load()
 
+    def _prune_unique_plates_locked(self) -> int:
+        """Prunes oldest unique plate entries when exceeding max_unique_plates. Caller holds _lock."""
+        excess = len(self.unique_plates) - self.max_unique_plates
+        if excess <= 0:
+            return 0
+        # Keep the most recently seen entries
+        sorted_keys = sorted(
+            self.unique_plates.items(),
+            key=lambda kv: float(kv[1].get("last_seen", 0.0)),
+            reverse=True,
+        )
+        self.unique_plates = dict(sorted_keys[: self.max_unique_plates])
+        return excess
+
     def load(self):
         """Loads plate log from disk into RAM."""
         with self._lock:
@@ -56,32 +74,72 @@ class PlateDatabase:
                     data = json.load(f)
                 self.unique_plates = data.get("unique_plates", {})
                 self.events = data.get("events", [])[-self.max_events:]
+                pruned = self._prune_unique_plates_locked()
+                if pruned > 0:
+                    print(
+                        f"[PLATE DB] Pruned {pruned} oldest unique plates to stay within "
+                        f"cap ({self.max_unique_plates}); scheduling compact rewrite."
+                    )
+                    self._dirty = True
                 print(f"[PLATE DB] Loaded {len(self.unique_plates)} unique plates, {len(self.events)} events.")
             except Exception as e:
                 print(f"[PLATE DB ERROR] Failed to load: {e}")
 
+    def _write_snapshot(self, payload: Dict[str, Any]) -> None:
+        """Writes compact JSON atomically to disk outside the main state lock."""
+        with self._save_io_lock:
+            try:
+                os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
+                tmp_path = f"{self.db_path}.tmp"
+                with open(tmp_path, "w") as f:
+                    json.dump(payload, f, separators=(",", ":"))
+                os.replace(tmp_path, self.db_path)
+            except Exception as e:
+                print(f"[PLATE DB SAVE ERROR] Failed to persist plate database: {e}")
+
     def save(self, force: bool = False):
-        """Persists plate log to disk if dirty or forced."""
+        """Persists plate log to disk if dirty or forced.
+
+        Non-forced flushes run asynchronously in a background daemon thread so disk I/O
+        never blocks the real-time inference worker thread.
+        """
         with self._lock:
             now = time.time()
             if not force and not self._dirty:
                 return
             if not force and (now - self._last_flush < self.flush_interval_s):
                 return
+            if not force and self._save_in_progress:
+                return
 
-            try:
-                os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
-                tmp_path = f"{self.db_path}.tmp"
-                with open(tmp_path, "w") as f:
-                    json.dump({
-                        "unique_plates": self.unique_plates,
-                        "events": self.events[-self.max_events:]
-                    }, f, indent=2)
-                os.replace(tmp_path, self.db_path)
-                self._dirty = False
-                self._last_flush = now
-            except Exception as e:
-                print(f"[PLATE DB SAVE ERROR] Failed to persist plate database: {e}")
+            payload = {
+                "unique_plates": {
+                    k: {
+                        "first_seen": v.get("first_seen", 0.0),
+                        "last_seen": v.get("last_seen", 0.0),
+                        "count": v.get("count", 1),
+                        "cameras": list(v.get("cameras", [])),
+                    }
+                    for k, v in self.unique_plates.items()
+                },
+                "events": list(self.events[-self.max_events:]),
+            }
+            self._dirty = False
+            self._last_flush = now
+            if not force:
+                self._save_in_progress = True
+
+        if force:
+            self._write_snapshot(payload)
+        else:
+            def _bg_save():
+                try:
+                    self._write_snapshot(payload)
+                finally:
+                    with self._lock:
+                        self._save_in_progress = False
+
+            threading.Thread(target=_bg_save, name="plate-db-flush", daemon=True).start()
 
     def fuse_plate(
         self,
@@ -216,9 +274,11 @@ class PlateDatabase:
                 "timestamp": ts
             })
 
-            # Trim to max_events in RAM
+            # Trim to max_events & max_unique_plates in RAM
             if len(self.events) > self.max_events:
                 self.events = self.events[-self.max_events:]
+            if len(self.unique_plates) > self.max_unique_plates:
+                self._prune_unique_plates_locked()
 
             self._dirty = True
 

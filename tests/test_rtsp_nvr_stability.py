@@ -1,0 +1,449 @@
+"""
+Unit tests for multi-channel NVR RTSP stability, Metis AIPU leak prevention,
+ProcessSupervisor crash diagnostics, and PlateDatabase pruning:
+1. Pure-Python RTSP pre-flight prober (200 OK, RFC 2617 Digest Auth with socket close, 404, non-RTSP).
+2. Multi-channel NVR batch staggering (_split_nvr_stagger_batch).
+3. Offline camera isolation without mutating self.plan (preserving _schedule_reconnect).
+4. Iterative, leak-free _rebuild() cleanup on GStreamer preroll failure.
+5. ProcessSupervisor crash classification (axr_device_connect vs RTSP) & conditional firmware reload.
+6. PlateDatabase max_unique_plates cap and pruning on load/log.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from src.utils.plate_db import PlateDatabase
+from src.utils.supervisor import ProcessSupervisor
+from src.voyager.capacity_planner import CapacityPlan, NetworkSpec, PipelineGroup, TIERS
+from src.voyager.rtsp_probe import probe_rtsp_sources, probe_rtsp_url
+from src.voyager.stream_runtime import VoyagerRuntime
+
+
+class _MockRTSPServer:
+    """Minimal local TCP RTSP server supporting 200, 404, and Dahua-style Digest Auth."""
+
+    def __init__(self, routes: dict, close_after_401: bool = True):
+        self.routes = routes  # path_query -> ("200" | "404" | "digest", user, pwd)
+        self.close_after_401 = close_after_401
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port = self._sock.getsockname()[1]
+        self._sock.listen(16)
+        self._sock.settimeout(0.2)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn: socket.socket):
+        realm = "Login to DahuaNVR"
+        nonce = "deadbeef12345678"
+        conn.settimeout(2.0)
+        try:
+            for _ in range(3):
+                data = conn.recv(4096)
+                if not data:
+                    break
+                text = data.decode("latin-1", errors="replace")
+                lines = text.splitlines()
+                if not lines:
+                    break
+                parts = lines[0].split()
+                method = parts[0]
+                uri = parts[1] if len(parts) > 1 else ""
+                path_q = "/" + uri.split("/", 3)[-1] if uri.count("/") >= 3 else "/"
+
+                cseq = "1"
+                auth_hdr = ""
+                for ln in lines[1:]:
+                    if ln.lower().startswith("cseq:"):
+                        cseq = ln.split(":", 1)[1].strip()
+                    elif ln.lower().startswith("authorization:"):
+                        auth_hdr = ln.split(":", 1)[1].strip()
+
+                mode, expected_user, expected_pwd = self.routes.get(path_q, ("404", "", ""))
+                if mode == "200":
+                    conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/sdp\r\n\r\n".encode())
+                    break
+                elif mode == "404":
+                    conn.sendall(f"RTSP/1.0 404 Not Found\r\nCSeq: {cseq}\r\n\r\n".encode())
+                    break
+                elif mode == "digest":
+                    ha1 = hashlib.md5(f"{expected_user}:{realm}:{expected_pwd}".encode()).hexdigest()
+                    ha2 = hashlib.md5(f"{method}:{uri}".encode()).hexdigest()
+                    expected_resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+                    if f'response="{expected_resp}"' in auth_hdr:
+                        conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/sdp\r\n\r\n".encode())
+                        break
+                    else:
+                        conn.sendall(
+                            f'RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n'
+                            f'WWW-Authenticate: Digest realm="{realm}", nonce="{nonce}"\r\n\r\n'.encode()
+                        )
+                        if self.close_after_401:
+                            break
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self):
+        self._stop.set()
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+        self._thread.join(timeout=1.0)
+
+
+class TestRtspNvrStability(unittest.TestCase):
+
+    def test_rtsp_probe_direct_digest_and_404(self):
+        """Verifies pure-Python RTSP DESCRIBE probe for 200 OK, Digest Auth (with 401 disconnect), and 404."""
+        srv = _MockRTSPServer(
+            routes={
+                "/cam/realmonitor?channel=1&subtype=1": ("200", "", ""),
+                "/cam/realmonitor?channel=2&subtype=1": ("digest", "admin", "secret123"),
+                "/cam/realmonitor?channel=4&subtype=1": ("404", "", ""),
+            },
+            close_after_401=True,
+        )
+        try:
+            ok1, det1, _ = probe_rtsp_url(f"rtsp://127.0.0.1:{srv.port}/cam/realmonitor?channel=1&subtype=1", timeout_s=2.0)
+            self.assertTrue(ok1)
+            self.assertIn("200", det1)
+
+            ok2, det2, _ = probe_rtsp_url(
+                f"rtsp://admin:secret123@127.0.0.1:{srv.port}/cam/realmonitor?channel=2&subtype=1",
+                timeout_s=2.0,
+            )
+            self.assertTrue(ok2, f"Expected Digest auth to succeed, got: {det2}")
+            self.assertIn("200", det2)
+
+            # Wrong password must fail with 401
+            ok2_bad, det2_bad, _ = probe_rtsp_url(
+                f"rtsp://admin:wrongpass@127.0.0.1:{srv.port}/cam/realmonitor?channel=2&subtype=1",
+                timeout_s=2.0,
+            )
+            self.assertFalse(ok2_bad)
+            self.assertIn("401", det2_bad)
+
+            # Offline channel returns 404
+            ok4, det4, _ = probe_rtsp_url(
+                f"rtsp://admin:secret123@127.0.0.1:{srv.port}/cam/realmonitor?channel=4&subtype=1",
+                timeout_s=2.0,
+            )
+            self.assertFalse(ok4)
+            self.assertIn("404", det4)
+
+            # Non-RTSP bypass
+            ok_file, det_file, _ = probe_rtsp_url("/tmp/sample.mp4")
+            self.assertTrue(ok_file)
+            self.assertEqual(det_file, "non-rtsp")
+
+            # Batch probe separates reachable vs unreachable
+            reachable, unreachable = probe_rtsp_sources(
+                [
+                    ("cam_01", f"rtsp://127.0.0.1:{srv.port}/cam/realmonitor?channel=1&subtype=1"),
+                    ("cam_02", f"rtsp://admin:secret123@127.0.0.1:{srv.port}/cam/realmonitor?channel=2&subtype=1"),
+                    ("cam_03", f"rtsp://admin:secret123@127.0.0.1:{srv.port}/cam/realmonitor?channel=4&subtype=1"),
+                ],
+                timeout_s=2.0,
+                same_host_stagger_s=0.05,
+                transient_retries=0,
+            )
+            self.assertEqual([c for c, _ in reachable], ["cam_01", "cam_02"])
+            self.assertEqual([c for c, _, _ in unreachable], ["cam_03"])
+        finally:
+            srv.close()
+
+    def test_split_nvr_stagger_batch(self):
+        """Verifies same-host NVR channels are staggered while independent IP cameras start together."""
+        nvr_pairs = [
+            ("cam_01", "rtsp://u:p@192.168.1.103:554/cam/realmonitor?channel=1&subtype=1"),
+            ("cam_02", "rtsp://u:p@192.168.1.103:554/cam/realmonitor?channel=2&subtype=1"),
+            ("cam_03", "rtsp://u:p@192.168.1.103:554/cam/realmonitor?channel=4&subtype=1"),
+            ("cam_04", "rtsp://u:p@192.168.1.103:554/cam/realmonitor?channel=5&subtype=1"),
+        ]
+        init, stag = VoyagerRuntime._split_nvr_stagger_batch(nvr_pairs, stagger_enabled=True)
+        self.assertEqual([c for c, _ in init], ["cam_01"])
+        self.assertEqual([c for c, _ in stag], ["cam_02", "cam_03", "cam_04"])
+
+        # Independent cameras on distinct hosts all start in the initial batch
+        indep_pairs = [
+            ("cam_a", "rtsp://u:p@192.168.1.10:554/stream1"),
+            ("cam_b", "rtsp://u:p@192.168.1.11:554/stream1"),
+        ]
+        init2, stag2 = VoyagerRuntime._split_nvr_stagger_batch(indep_pairs, stagger_enabled=True)
+        self.assertEqual([c for c, _ in init2], ["cam_a", "cam_b"])
+        self.assertEqual(stag2, [])
+
+    def test_rebuild_staggers_nvr_and_preserves_plan_for_offline_camera(self):
+        """Verifies _rebuild probes before AIPU alloc, staggers NVR channels, and keeps self.plan intact."""
+        srv = _MockRTSPServer(
+            routes={
+                "/cam/realmonitor?channel=1&subtype=1": ("200", "", ""),
+                "/cam/realmonitor?channel=2&subtype=1": ("200", "", ""),
+                "/cam/realmonitor?channel=4&subtype=1": ("404", "", ""),  # Offline!
+                "/cam/realmonitor?channel=5&subtype=1": ("200", "", ""),
+            }
+        )
+        try:
+            added_sources = []
+            created_initial_sources = []
+            stop_evt = threading.Event()
+
+            class FakeStream:
+                def __init__(self, initial_srcs):
+                    self._next_sid = len(initial_srcs)
+                    self.pipelines = [SimpleNamespace(sources={i: s for i, s in enumerate(initial_srcs)})]
+
+                def add_source(self, src, pipeline=None):
+                    sid = self._next_sid
+                    self._next_sid += 1
+                    added_sources.append(src)
+                    return sid
+
+                def with_events(self):
+                    while not stop_evt.is_set():
+                        time.sleep(0.05)
+                    return iter([])
+
+                def stop(self):
+                    stop_evt.set()
+
+            def fake_create_stream(**kwargs):
+                created_initial_sources.append(list(kwargs["sources"]))
+                return FakeStream(kwargs["sources"])
+
+            fake_sdk = SimpleNamespace(
+                create_inference_stream=fake_create_stream,
+                FrameEventType=SimpleNamespace(source_error="err", end_of_source="eos"),
+            )
+
+            with patch("src.voyager.sdk.sdk_modules", return_value=fake_sdk), \
+                 patch.object(VoyagerRuntime, "network_yaml", return_value="/tmp/net.yaml"):
+                runtime = VoyagerRuntime(
+                    {
+                        "disable_tracers": True,
+                        "patch_voyager_input": False,
+                        "rtsp_preflight_probe": True,
+                        "rtsp_probe_timeout_s": 2.0,
+                        "stagger_nvr_sources": True,
+                        "nvr_stagger_delay_s": 0.05,
+                        "reconnect_interval_s": 10.0,
+                    },
+                    on_result=lambda *a: None,
+                    on_event=lambda *a: None,
+                )
+
+                spec = NetworkSpec("yolov8spose", face=True, lpr=True)
+                group = PipelineGroup(
+                    spec=spec,
+                    camera_ids=["cam_01", "cam_02", "cam_03", "cam_04"],
+                    sources=[
+                        f"rtsp://127.0.0.1:{srv.port}/cam/realmonitor?channel=1&subtype=1",
+                        f"rtsp://127.0.0.1:{srv.port}/cam/realmonitor?channel=2&subtype=1",
+                        f"rtsp://127.0.0.1:{srv.port}/cam/realmonitor?channel=4&subtype=1",
+                        f"rtsp://127.0.0.1:{srv.port}/cam/realmonitor?channel=5&subtype=1",
+                    ],
+                )
+                plan = CapacityPlan(
+                    tier=TIERS[1],
+                    fps=15,
+                    groups=[group],
+                    aipu_utilization=0.3,
+                    decode_mpx_per_s=20.0,
+                    decode_utilization=0.02,
+                    host_results_per_s=60.0,
+                    overloaded=False,
+                    profile="auto",
+                )
+
+                try:
+                    runtime._rebuild(plan)
+                    # Wait briefly for staggered background attachment thread to finish
+                    deadline = time.time() + 2.0
+                    while len(added_sources) < 2 and time.time() < deadline:
+                        time.sleep(0.05)
+
+                    # 1. Only 1 NVR source passed to create_inference_stream (no handshake storm!)
+                    self.assertEqual(len(created_initial_sources), 1)
+                    self.assertEqual(len(created_initial_sources[0]), 1)
+                    self.assertIn("channel=1", created_initial_sources[0][0])
+
+                    # 2. Healthy remaining NVR channels (ch2, ch5) attached sequentially via add_source
+                    self.assertEqual(len(added_sources), 2)
+                    self.assertTrue(any("channel=2" in s for s in added_sources))
+                    self.assertTrue(any("channel=5" in s for s in added_sources))
+
+                    # 3. Offline channel (cam_03 / ch4) was isolated WITHOUT mutating self.plan!
+                    self.assertIsNotNone(runtime.plan.group_for("cam_03"))
+                    self.assertEqual(runtime.camera_state.get("cam_03"), "error")
+                    self.assertIn("cam_03", runtime._reconnecting)
+                finally:
+                    runtime.stop()
+        finally:
+            srv.close()
+
+    def test_rebuild_cleans_up_leaked_pipeline_and_promotes_next_camera_on_preroll_error(self):
+        """Verifies iterative _rebuild calls _cleanup_failed_pipeline_elements and promotes cam_02."""
+        attempts = []
+        stop_evt = threading.Event()
+
+        class FakeStream:
+            def __init__(self, srcs):
+                self.pipelines = [SimpleNamespace(sources={0: srcs[0]})]
+
+            def add_source(self, src, pipeline=None):
+                return 1
+
+            def with_events(self):
+                while not stop_evt.is_set():
+                    time.sleep(0.05)
+                return iter([])
+
+            def stop(self):
+                stop_evt.set()
+
+        def fake_create_stream(**kwargs):
+            srcs = list(kwargs["sources"])
+            attempts.append(srcs)
+            if len(attempts) == 1:
+                raise RuntimeError(
+                    "Error in GStreamer pipeline from an unlinked source : rtspsrc0 "
+                    "(location:rtsp://192.168.1.103:554/cam/realmonitor?channel=1&subtype=1): "
+                    "gst_rtspsrc_retrieve_sdp (): Failed to connect."
+                )
+            return FakeStream(srcs)
+
+        fake_sdk = SimpleNamespace(
+            create_inference_stream=fake_create_stream,
+            FrameEventType=SimpleNamespace(source_error="err", end_of_source="eos"),
+        )
+
+        with patch("src.voyager.sdk.sdk_modules", return_value=fake_sdk), \
+             patch.object(VoyagerRuntime, "network_yaml", return_value="/tmp/net.yaml"), \
+             patch("src.voyager.stream_runtime._cleanup_failed_pipeline_elements", return_value=1) as mock_cleanup:
+            runtime = VoyagerRuntime(
+                {
+                    "disable_tracers": True,
+                    "patch_voyager_input": False,
+                    "rtsp_preflight_probe": False,
+                    "stagger_nvr_sources": True,
+                    "nvr_stagger_delay_s": 0.05,
+                    "reconnect_interval_s": 10.0,
+                },
+                on_result=lambda *a: None,
+                on_event=lambda *a: None,
+            )
+            spec = NetworkSpec("yolov8spose", face=True, lpr=True)
+            group = PipelineGroup(
+                spec=spec,
+                camera_ids=["cam_01", "cam_02"],
+                sources=[
+                    "rtsp://u:p@192.168.1.103:554/cam/realmonitor?channel=1&subtype=1",
+                    "rtsp://u:p@192.168.1.103:554/cam/realmonitor?channel=2&subtype=1",
+                ],
+            )
+            plan = CapacityPlan(
+                tier=TIERS[1],
+                fps=15,
+                groups=[group],
+                aipu_utilization=0.2,
+                decode_mpx_per_s=10.0,
+                decode_utilization=0.01,
+                host_results_per_s=30.0,
+                overloaded=False,
+                profile="auto",
+            )
+            try:
+                runtime._rebuild(plan)
+                # Attempt 1 failed on cam_01 -> cleanup ran -> cam_02 promoted for Attempt 2
+                self.assertEqual(mock_cleanup.call_count, 1)
+                self.assertEqual(len(attempts), 2)
+                self.assertIn("channel=1", attempts[0][0])
+                self.assertIn("channel=2", attempts[1][0])
+                # cam_01 remains in self.plan and is scheduled for reconnect
+                self.assertIsNotNone(runtime.plan.group_for("cam_01"))
+                self.assertIn("cam_01", runtime._reconnecting)
+            finally:
+                runtime.stop()
+
+    def test_supervisor_crash_classification_and_conditional_firmware_reload(self):
+        """Verifies supervisor classifies axr_device_connect & RTSP errors and avoids unnecessary firmware reload."""
+        sup = ProcessSupervisor(["echo", "ok"])
+
+        # Case 1: axr_device_connect C++ abort -> HW crash -> reload firmware
+        sup.output_buffer.clear()
+        sup.output_buffer.append("what():  axr_device_connect failed : requested num_sub_devices(1) > available (4)")
+        reason_hw = sup._extract_crash_reason()
+        self.assertIn("axr_device_connect", reason_hw)
+        self.assertTrue(sup._needs_firmware_reload(-6, "SIGABRT", reason_hw))
+
+        # Case 2: RTSP preroll error with exit code 1 -> network error -> skip firmware reload
+        sup.output_buffer.clear()
+        sup.output_buffer.append("ERROR : gst_rtspsrc_retrieve_sdp (): Failed to connect. (Generic error)")
+        sup.output_buffer.append("[FATAL] Voyager stream failed to start (see above).")
+        reason_rtsp = sup._extract_crash_reason()
+        self.assertIn("RTSP", reason_rtsp)
+        self.assertFalse(sup._needs_firmware_reload(1, "NONE", reason_rtsp))
+
+    def test_plate_db_prunes_excess_unique_plates(self):
+        """Verifies PlateDatabase enforces max_unique_plates cap and keeps most recent plates."""
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "plate_db.json")
+            # Seed a bloated DB with 250 unique plates
+            bloated = {
+                "unique_plates": {
+                    f"CAB-{1000 + i}": {
+                        "first_seen": float(i),
+                        "last_seen": float(i),
+                        "count": 1,
+                        "cameras": ["cam_01"],
+                    }
+                    for i in range(250)
+                },
+                "events": [],
+            }
+            with open(db_path, "w") as f:
+                json.dump(bloated, f)
+
+            db = PlateDatabase(db_path=db_path, max_events=500, max_unique_plates=100)
+            self.assertEqual(len(db.unique_plates), 100)
+            # Most recent entry (i=249 -> CAB-1249) kept; oldest (i=0 -> CAB-1000) pruned
+            self.assertIn("CAB-1249", db.unique_plates)
+            self.assertNotIn("CAB-1000", db.unique_plates)
+
+            # Logging a new plate keeps count <= 100
+            db.log_plate("WP-9999", "cam_01", confidence=0.95, now=1000.0)
+            self.assertEqual(len(db.unique_plates), 100)
+            self.assertIn("WP-9999", db.unique_plates)
+            db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -90,6 +90,10 @@ voyager:
   mvm_utilization: null # Keep null (default 100%); avoids hardware board manager reinit timeout
   specified_frame_rate: 0 # 0 prevents videorate duplicate buffer crash (inplace_addstreamid)
   reconnect_interval_s: 5
+  rtsp_preflight_probe: true # Pre-flight probe RTSP channels before allocating Metis AIPU cores
+  rtsp_probe_timeout_s: 4.0 # Per-channel RTSP DESCRIBE timeout (seconds)
+  stagger_nvr_sources: true # Stagger multi-channel NVR channels via add_source to avoid SDP connection storms
+  nvr_stagger_delay_s: 0.75 # Delay between attaching consecutive channels on the same NVR host:port
   thresholds:
     person_conf: 0.55
     person_nms_iou: 0.45

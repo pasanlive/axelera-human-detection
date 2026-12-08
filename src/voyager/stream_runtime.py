@@ -18,10 +18,12 @@ Inference runtimes.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import math
 import os
 import random
+import re as _re
 import tempfile
 import threading
 import time
@@ -40,6 +42,13 @@ from src.voyager.network_builder import (
     write_network,
 )
 from src.voyager.result_parser import FrameAnalysis, parse_frame_result
+from src.voyager.rtsp_probe import (
+    is_rtsp_source,
+    mask_rtsp_url,
+    probe_rtsp_sources,
+    probe_rtsp_url,
+    rtsp_host_port,
+)
 
 # on_result(cam_id, analysis, get_image) - get_image() returns a BGR ndarray copy and is
 # only valid during the callback (Voyager recycles the underlying buffer afterwards).
@@ -130,6 +139,62 @@ class BaseRuntime:
 
 _VOYAGER_INPUT_PATCHED = False
 _CAMERA_TRANSPORTS: dict[str, str] = {}
+_TRACKING_BUILD_ELEMENTS = False
+_ACTIVE_BUILD_ELEMENTS: List[Any] = []
+_BUILD_ELEMENTS_LOCK = threading.Lock()
+
+
+def _cleanup_failed_pipeline_elements() -> int:
+    """Deterministically stops (Gst.State.NULL) any GStreamer pipelines/elements created
+    during a failed create_inference_stream() call.
+
+    Prevents leaked axinferencenet C++ elements from retaining Metis AIPU sub-device
+    handles across retries (which otherwise aborts with:
+    'axr_device_connect failed : requested num_sub_devices(1) > available (4)').
+    """
+    with _BUILD_ELEMENTS_LOCK:
+        elems = list(_ACTIVE_BUILD_ELEMENTS)
+        _ACTIVE_BUILD_ELEMENTS.clear()
+
+    if not elems:
+        gc.collect()
+        return 0
+
+    cleaned_pipes = 0
+    seen_pipes: set[int] = set()
+    try:
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+
+        for elem in elems:
+            try:
+                cur = elem
+                top_pipe = None
+                while cur is not None:
+                    if isinstance(cur, Gst.Pipeline):
+                        top_pipe = cur
+                    cur = cur.get_parent() if hasattr(cur, "get_parent") else None
+
+                if top_pipe is not None and id(top_pipe) not in seen_pipes:
+                    seen_pipes.add(id(top_pipe))
+                    top_pipe.set_state(Gst.State.NULL)
+                    try:
+                        top_pipe.get_state(5 * Gst.SECOND)
+                    except Exception:
+                        pass
+                    cleaned_pipes += 1
+                elif top_pipe is None and hasattr(elem, "set_state"):
+                    elem.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        elems.clear()
+        gc.collect()
+
+    return cleaned_pipes
 
 
 def register_camera_transport(url: str, transport: str) -> None:
@@ -276,6 +341,10 @@ def _patch_voyager_stream_input() -> None:
 
             elem = _orig_create_element(element)
 
+            if _TRACKING_BUILD_ELEMENTS and inst in ("axinferencenet", "rtspsrc", "appsink"):
+                with _BUILD_ELEMENTS_LOCK:
+                    _ACTIVE_BUILD_ELEMENTS.append(elem)
+
             if inst == "axinferencenet":
                 for prop_name, prop_val in [
                     ("double_buffer", False),
@@ -317,7 +386,7 @@ def _patch_voyager_stream_input() -> None:
                     ("do-rtsp-keep-alive", True),
                     ("tcp-timeout", 30000000),
                     ("timeout", 15000000),
-                    ("retry", 5),
+                    ("retry", 20),
                     ("drop-on-latency", False),
                     ("latency", 500),
                 ]:
@@ -448,6 +517,21 @@ def _patch_voyager_stream_input() -> None:
                 except Exception as e:
                     print(f"[VOYAGER HW] Could not connect rtspsrc pad-added: {e}")
 
+                def _on_rtspsrc_select_stream(src_elem: Any, num: int, caps: Any) -> bool:
+                    if caps is None:
+                        return True
+                    caps_str = caps.to_string() if hasattr(caps, "to_string") else str(caps)
+                    # Reject audio/application/metadata tracks BEFORE RTSP SETUP so NVRs
+                    # never allocate redundant audio RTP sessions or exhaust channel limits.
+                    if "media=(string)audio" in caps_str or "media=(string)application" in caps_str:
+                        return False
+                    return True
+
+                try:
+                    elem.connect("select-stream", _on_rtspsrc_select_stream)
+                except Exception:
+                    pass
+
             elif inst == "queue":
                 # Leaky downstream queue: allows at most 1 buffer between decoder and AIPU.
                 # If a catch-up burst arrives from the network/decoder or latency temporarily spikes,
@@ -574,7 +658,7 @@ def _patch_voyager_stream_input() -> None:
             'do-rtsp-keep-alive': True,
             'tcp-timeout': 30000000,
             'timeout': 15000000,
-            'retry': 5,
+            'retry': 20,
             'buffer-mode': 1,
             'ntp-sync': False,
             'connections': {'stream_%u': f'rtspcapsfilter{stream_idx}.sink'},
@@ -699,8 +783,12 @@ class VoyagerRuntime(BaseRuntime):
         self.aipu_cores = int(vcfg.get("aipu_cores", 4))
         self.reconnect_s = float(vcfg.get("reconnect_interval_s", 5.0))
         self.disable_tracers = bool(vcfg.get("disable_tracers", False))
+        self.rtsp_preflight_probe = bool(vcfg.get("rtsp_preflight_probe", True))
+        self.rtsp_probe_timeout_s = float(vcfg.get("rtsp_probe_timeout_s", 4.0))
+        self.stagger_nvr_sources = bool(vcfg.get("stagger_nvr_sources", True))
+        self.nvr_stagger_delay_s = float(vcfg.get("nvr_stagger_delay_s", 0.75))
         self.build_opts = build_options_from_config(vcfg)
-        rtsp_proto = str(vcfg.get("rtsp_transport", "all")).lower()
+        rtsp_proto = str(vcfg.get("rtsp_transport", "tcp")).lower()
         os.environ["AXELERA_RTSP_PROTOCOL"] = rtsp_proto
         clock = vcfg.get("aipu_clock_mhz")
         mvm = vcfg.get("mvm_utilization")
@@ -822,7 +910,87 @@ class VoyagerRuntime(BaseRuntime):
             rtsp_latency=self.rtsp_latency,
         )
 
+    @staticmethod
+    def _split_nvr_stagger_batch(
+        cam_src_pairs: List[Tuple[str, str]],
+        stagger_enabled: bool = True,
+    ) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+        """Splits (cam_id, source_url) into an initial batch and a staggered NVR batch.
+
+        When multiple cameras share the same RTSP host:port (e.g. a 4-channel Dahua/Hikvision NVR),
+        only the first channel per host:port is included in the initial create_inference_stream()
+        call. The remaining channels on that NVR are attached sequentially via stream.add_source()
+        to eliminate simultaneous SDP handshake storms.
+        """
+        if not stagger_enabled or len(cam_src_pairs) <= 1:
+            return list(cam_src_pairs), []
+
+        initial: List[Tuple[str, str]] = []
+        staggered: List[Tuple[str, str]] = []
+        seen_hosts: set[Tuple[str, int]] = set()
+
+        for cam_id, src in cam_src_pairs:
+            hp = rtsp_host_port(src)
+            if hp is None:
+                initial.append((cam_id, src))
+            elif hp not in seen_hosts:
+                seen_hosts.add(hp)
+                initial.append((cam_id, src))
+            else:
+                staggered.append((cam_id, src))
+
+        return initial, staggered
+
+    def _interruptible_sleep(self, seconds: float) -> bool:
+        """Sleeps up to `seconds`, waking early if self._stopping becomes True.
+        Returns True if completed normally, False if interrupted by stop.
+        """
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while not self._stopping:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return True
+            time.sleep(min(0.2, rem))
+        return False
+
+    def _attach_staggered_sources(
+        self,
+        stream: Any,
+        stagger_plan: List[Tuple[str, List[Tuple[str, str]]]],
+    ) -> None:
+        """Attaches additional same-host NVR channels sequentially after initial preroll."""
+        def _worker():
+            for network, pairs in stagger_plan:
+                for cam_id, src in pairs:
+                    if not self._interruptible_sleep(self.nvr_stagger_delay_s):
+                        return
+                    with self._lock:
+                        if self._stopping or self._stream is not stream:
+                            return
+                        pm = self._pipes.get(network)
+                        if pm is None:
+                            return
+                        if cam_id in self._cam_to_sid:
+                            continue
+                        try:
+                            sid = stream.add_source(src, pipeline=pm)
+                            self._sid_to_cam[int(sid)] = cam_id
+                            self._cam_to_sid[cam_id] = int(sid)
+                            self.camera_state[cam_id] = "connecting"
+                            self.on_event(cam_id, "info", f"Staggered NVR source attached (sid={sid})")
+                        except Exception as e:
+                            self.camera_state[cam_id] = "error"
+                            self.on_event(
+                                cam_id,
+                                "warning",
+                                f"Staggered add_source failed ({e}); scheduling background reconnect",
+                            )
+                            self._schedule_reconnect(cam_id)
+
+        threading.Thread(target=_worker, name="nvr-stagger-attach", daemon=True).start()
+
     def _rebuild(self, plan: CapacityPlan) -> None:
+        global _TRACKING_BUILD_ELEMENTS
         self._stop_stream()
         self.plan = plan
         if not plan.groups:
@@ -832,8 +1000,9 @@ class VoyagerRuntime(BaseRuntime):
             io.SinglePipeInput._global_fps_limit = plan.fps
         except Exception:
             pass
+
         sdk = self.sdk
-        first, rest = plan.groups[0], plan.groups[1:]
+        self._stopping = False
         sys_kwargs: Dict[str, Any] = dict(allow_hardware_codec=self.allow_hw_codec, timeout=0)
         if self.build_root:
             sys_kwargs["build_root"] = self.build_root
@@ -854,106 +1023,268 @@ class VoyagerRuntime(BaseRuntime):
                 "end_to_end_fps", "core_temp", "device_fps", "cpu_usage",
                 _aipu_cores=self.aipu_cores, pipe_type="gst",
             )
-        self._stopping = False
-        import re as _re
 
-        shown = [_re.sub(r"//[^@/]+@", "//***@", s) for s in first.sources]
-        rate_str = f"fps={self.vcfg['specified_frame_rate']}" if self.vcfg.get("specified_frame_rate", 0) else f"budget_fps={plan.fps} (camera-rate)"
-        self.on_event(None, "info", f"Building Voyager stream: network={first.network} sources={shown} "
-                                    f"hw_decode={self.allow_hw_codec} {rate_str} cores={self.aipu_cores}")
+        # ── Step 1: Pre-flight RTSP probe BEFORE allocating Metis AIPU cores ──
+        # Never mutate self.plan (self.plan remains the full desired plan so
+        # _schedule_reconnect can always look up offline cameras and re-attach them).
+        working_groups: List[Tuple[PipelineGroup, List[Tuple[str, str]]]] = []
+        offline_cams: List[str] = []
+
+        while not self._stopping:
+            working_groups = []
+            offline_cams = []
+            for g in plan.groups:
+                pairs = list(zip(g.camera_ids, g.sources))
+                if self.rtsp_preflight_probe and any(is_rtsp_source(s) for _, s in pairs):
+                    reachable, unreachable = probe_rtsp_sources(
+                        pairs,
+                        timeout_s=self.rtsp_probe_timeout_s,
+                        same_host_stagger_s=0.35,
+                        transient_retries=1,
+                    )
+                    for cam_id, _, reason in unreachable:
+                        self.camera_state[cam_id] = "error"
+                        offline_cams.append(cam_id)
+                        self.on_event(
+                            cam_id,
+                            "warning",
+                            f"Camera unreachable at startup ({reason}); will reconnect in background",
+                        )
+                    if reachable:
+                        working_groups.append((g, reachable))
+                else:
+                    if pairs:
+                        working_groups.append((g, pairs))
+
+            if working_groups:
+                break
+
+            # All cameras are temporarily unreachable (e.g. NVR rebooting / LAN outage).
+            # Wait cleanly without crashing the worker or allocating/flashing Metis AIPU.
+            self.on_event(
+                None,
+                "warning",
+                f"All RTSP cameras currently unreachable; re-probing in {self.reconnect_s:.1f}s...",
+            )
+            if not self._interruptible_sleep(self.reconnect_s):
+                return
+
+        if self._stopping or not working_groups:
+            return
+
+        # ── Step 2: Split same-host NVR channels into initial + staggered batches ──
+        first_group, first_reachable = working_groups[0]
+        rest_groups = working_groups[1:]
+        is_zoo_tracker = (
+            first_group.network == "yolov5m-v7-coco-tracker"
+            or getattr(first_group.spec, "pose_model", "") == "yolov5m-v7-coco-tracker"
+        )
+        initial_pairs, staggered_first = self._split_nvr_stagger_batch(
+            first_reachable,
+            stagger_enabled=self.stagger_nvr_sources and not is_zoo_tracker,
+        )
+        if staggered_first:
+            print(
+                f"[RTSP STAGGER] Multi-channel NVR detected: starting with "
+                f"{[c for c, _ in initial_pairs]}, staggering {[c for c, _ in staggered_first]} "
+                f"by {self.nvr_stagger_delay_s:.2f}s/channel"
+            )
+
+        # ── Step 3: Iterative, leak-free stream build loop (NO recursion inside except) ──
+        device_recovery_attempted = False
+        rtsp_retries = 0
+        max_rtsp_retries = 2
+        stream = None
         t0 = time.time()
-        is_zoo_tracker = (first.network == "yolov5m-v7-coco-tracker" or getattr(first.spec, "pose_model", "") == "yolov5m-v7-coco-tracker")
-        try:
-            if is_zoo_tracker:
-                log_level = 20
-                if hasattr(sdk, "logging_utils") and sdk.logging_utils is not None:
-                    log_level = getattr(sdk.logging_utils, "INFO", 20)
-                stream = sdk.create_inference_stream(
-                    network="yolov5m-v7-coco-tracker",
-                    sources=list(first.sources),
-                    pipe_type="gst",
-                    log_level=log_level,
-                )
-            else:
-                stream = sdk.create_inference_stream(
-                    network=self.network_yaml(first.spec),
-                    sources=list(first.sources),
-                    tracers=tracers,
-                    **sys_kwargs,
-                    **self._pipeline_kwargs(plan),
-                )
-        except NetworkNotCompiledError as e:
-            # A missing build is a setup problem, not a tiling problem: fail loudly.
-            self.last_error = str(e)
-            raise
-        except Exception as e:
-            err_str = str(e)
-            if ("No devices found" in err_str or "device count mismatch" in err_str) and not getattr(self, "_device_recovery_attempted", False):
-                self._device_recovery_attempted = True
+
+        while not self._stopping:
+            if not initial_pairs:
+                if staggered_first:
+                    initial_pairs = [staggered_first.pop(0)]
+                else:
+                    raise RuntimeError("No reachable camera sources available to start Voyager stream")
+
+            init_cam_ids = [c for c, _ in initial_pairs]
+            init_sources = [s for _, s in initial_pairs]
+            shown = [mask_rtsp_url(s) for s in init_sources]
+            rate_str = (
+                f"fps={self.vcfg['specified_frame_rate']}"
+                if self.vcfg.get("specified_frame_rate", 0)
+                else f"budget_fps={plan.fps} (camera-rate)"
+            )
+            self.on_event(
+                None,
+                "info",
+                f"Building Voyager stream: network={first_group.network} sources={shown} "
+                f"hw_decode={self.allow_hw_codec} {rate_str} cores={self.aipu_cores}",
+            )
+
+            t0 = time.time()
+            err_str: Optional[str] = None
+            is_not_compiled = False
+            not_compiled_exc: Optional[BaseException] = None
+
+            with _BUILD_ELEMENTS_LOCK:
+                _ACTIVE_BUILD_ELEMENTS.clear()
+            _TRACKING_BUILD_ELEMENTS = True
+            try:
+                if is_zoo_tracker:
+                    log_level = 20
+                    if hasattr(sdk, "logging_utils") and sdk.logging_utils is not None:
+                        log_level = getattr(sdk.logging_utils, "INFO", 20)
+                    stream = sdk.create_inference_stream(
+                        network="yolov5m-v7-coco-tracker",
+                        sources=list(init_sources),
+                        pipe_type="gst",
+                        log_level=log_level,
+                    )
+                else:
+                    stream = sdk.create_inference_stream(
+                        network=self.network_yaml(first_group.spec),
+                        sources=list(init_sources),
+                        tracers=tracers,
+                        **sys_kwargs,
+                        **self._pipeline_kwargs(plan),
+                    )
+            except NetworkNotCompiledError as e:
+                is_not_compiled = True
+                not_compiled_exc = e
+                err_str = str(e)
+            except Exception as e:
+                err_str = str(e)
+            finally:
+                _TRACKING_BUILD_ELEMENTS = False
+
+            if err_str is None:
+                # Build succeeded: clear build tracking list without stopping the active pipeline
+                with _BUILD_ELEMENTS_LOCK:
+                    _ACTIVE_BUILD_ELEMENTS.clear()
+                break
+
+            # Failure path — we are OUTSIDE the `except` block so no traceback frames
+            # retain references to the failed GstStream / axinferencenet C++ objects.
+            cleaned = _cleanup_failed_pipeline_elements()
+            if cleaned > 0:
+                print(f"[VOYAGER HW] Cleaned up {cleaned} failed GStreamer pipeline(s) & released AIPU handles.")
+
+            if is_not_compiled and not_compiled_exc is not None:
+                self.last_error = err_str
+                raise not_compiled_exc
+
+            # Case 1: Metis PCIe device not accessible -> recover once
+            if ("No devices found" in err_str or "device count mismatch" in err_str) and not device_recovery_attempted:
+                device_recovery_attempted = True
                 self.on_event(None, "warning", f"Metis device not accessible ({err_str}). Performing automated PCIe bus recovery...")
                 try:
                     from src.utils.hw_diag import get_watchdog
                     get_watchdog().ensure_device_ready(force=True)
-                    time.sleep(1.0)
+                    if not self._interruptible_sleep(1.0):
+                        return
                     self.on_event(None, "info", "Retrying Voyager stream creation after PCIe recovery...")
-                    return self._rebuild(plan)
+                    continue
                 except Exception as rec_err:
                     self.on_event(None, "error", f"PCIe recovery failed: {rec_err}")
 
-            if any(s.startswith("tile[") for g in plan.groups for s in g.sources):
-                # Tiling with keypoint models is not verified on every SDK build: degrade, don't die.
-                self.on_event(None, "warning", f"Tiled pipeline failed to build ({e}); retrying without tiling")
+            # Case 2: Tiling failure -> strip tiling and retry
+            if any(s.startswith("tile[") for s in init_sources):
+                self.on_event(None, "warning", f"Tiled pipeline failed to build ({err_str}); retrying without tiling")
                 self._tiling_disabled = True
                 self._strip_tiling(plan)
-                return self._rebuild(plan)
+                initial_pairs = [(c, s.split("]:", 1)[1] if s.startswith("tile[") else s) for c, s in initial_pairs]
+                staggered_first = [(c, s.split("]:", 1)[1] if s.startswith("tile[") else s) for c, s in staggered_first]
+                if not self._interruptible_sleep(0.5):
+                    return
+                continue
 
-            # Handle transient RTSP connection / NVR preroll errors during startup
+            # Case 3: Transient RTSP preroll error -> isolate failing camera or retry cleanly
             if any(k in err_str for k in ("Could not open resource", "gst_rtspsrc_retrieve_sdp", "Failed to connect", "unlinked source")):
-                retries = getattr(self, "_rtsp_startup_retries", 0)
-                if retries < 3:
-                    self._rtsp_startup_retries = retries + 1
-                    self.on_event(None, "warning", f"RTSP connection/preroll busy on NVR ({err_str[:90]}...). Retrying in 2.0s (attempt {self._rtsp_startup_retries}/3)...")
-                    time.sleep(2.0)
-                    return self._rebuild(plan)
-                else:
-                    self._rtsp_startup_retries = 0
+                failed_idx = None
+                m = _re.search(r"rtspsrc(\d+)", err_str)
+                if m:
+                    failed_idx = int(m.group(1))
+                elif "location:" in err_str:
+                    for idx, s in enumerate(init_sources):
+                        s_clean = _re.sub(r"://[^@]+@", "://", s)
+                        if s_clean in err_str:
+                            failed_idx = idx
+                            break
 
-                    # Identify the failed source to isolate it so healthy cameras can still run
-                    failed_idx = None
-                    import re as _re
-                    m = _re.search(r"rtspsrc(\d+)", err_str)
-                    if m:
-                        failed_idx = int(m.group(1))
-                    elif "location:" in err_str:
-                        for idx, s in enumerate(first.sources):
-                            s_clean = _re.sub(r"://[^@]+@", "://", s)
-                            if s_clean in err_str:
-                                failed_idx = idx
-                                break
+                # If we have another healthy camera available (either in initial_pairs or staggered_first),
+                # immediately isolate the failed camera and promote the next healthy camera!
+                if failed_idx is not None and failed_idx < len(initial_pairs) and (len(initial_pairs) > 1 or staggered_first):
+                    failed_cam, _ = initial_pairs.pop(failed_idx)
+                    self.camera_state[failed_cam] = "error"
+                    if failed_cam not in offline_cams:
+                        offline_cams.append(failed_cam)
+                    self.on_event(
+                        failed_cam,
+                        "warning",
+                        f"Camera failed GStreamer preroll; isolating to background reconnect: {err_str[:90]}",
+                    )
+                    if not initial_pairs and staggered_first:
+                        initial_pairs.append(staggered_first.pop(0))
+                    if not self._interruptible_sleep(1.0):
+                        return
+                    continue
 
-                    if failed_idx is not None and failed_idx < len(first.sources) and len(first.sources) > 1:
-                        failed_cam = first.camera_ids[failed_idx]
-                        self.camera_state[failed_cam] = "error"
-                        self.on_event(failed_cam, "error", f"Camera failed during startup; isolating to keep other streams active: {err_str[:90]}")
-                        # Remove failed source from this group
-                        first.sources.pop(failed_idx)
-                        first.camera_ids.pop(failed_idx)
-                        self._schedule_reconnect(failed_cam)
-                        return self._rebuild(plan)
+                if rtsp_retries < max_rtsp_retries:
+                    rtsp_retries += 1
+                    self.on_event(
+                        None,
+                        "warning",
+                        f"RTSP preroll busy ({err_str[:90]}...). Retrying cleanly in 2.0s (attempt {rtsp_retries}/{max_rtsp_retries})...",
+                    )
+                    if not self._interruptible_sleep(2.0):
+                        return
+                    continue
 
-            self.last_error = str(e)
-            raise
+            self.last_error = err_str
+            raise RuntimeError(err_str)
+
+        if stream is None or self._stopping:
+            return
+
         self._stream = stream
         self._pipes = {}
         pipes = stream.pipelines
-        self._register_group(first, pipes[0])
-        for g in rest:
-            pm = stream.add_pipeline(network=self.network_yaml(g.spec), sources=list(g.sources))
-            self._register_group(g, pm)
+        self._register_group(
+            PipelineGroup(first_group.spec, [c for c, _ in initial_pairs], [s for _, s in initial_pairs]),
+            pipes[0],
+        )
+
+        stagger_plan: List[Tuple[str, List[Tuple[str, str]]]] = []
+        if staggered_first:
+            stagger_plan.append((first_group.network, staggered_first))
+
+        for g, reachable_pairs in rest_groups:
+            g_init, g_stag = self._split_nvr_stagger_batch(
+                reachable_pairs,
+                stagger_enabled=self.stagger_nvr_sources,
+            )
+            pm = stream.add_pipeline(network=self.network_yaml(g.spec), sources=[s for _, s in g_init])
+            self._register_group(
+                PipelineGroup(g.spec, [c for c, _ in g_init], [s for _, s in g_init]),
+                pm,
+            )
+            if g_stag:
+                stagger_plan.append((g.network, g_stag))
+
         self._thread = threading.Thread(target=self._consume, args=(stream,), name="voyager-consumer", daemon=True)
         self._thread.start()
-        self.on_event(None, "info", f"Voyager stream started in {time.time() - t0:.1f}s: tier={plan.tier.name} "
-                                    f"fps={plan.fps} pipelines={[g.network for g in plan.groups]}")
+        self.on_event(
+            None,
+            "info",
+            f"Voyager stream started in {time.time() - t0:.1f}s: tier={plan.tier.name} "
+            f"fps={plan.fps} pipelines={[g.network for g in plan.groups]}",
+        )
+
+        # Attach staggered NVR channels sequentially after pipeline is live
+        if stagger_plan:
+            self._attach_staggered_sources(stream, stagger_plan)
+
+        # Schedule background reconnection for any cameras isolated as offline at startup
+        for cam_id in offline_cams:
+            self._schedule_reconnect(cam_id)
 
     def _register_group(self, group: PipelineGroup, pm: Any) -> None:
         self._pipes[group.network] = pm
@@ -1123,22 +1454,45 @@ class VoyagerRuntime(BaseRuntime):
         def _reconnect():
             try:
                 while not self._stopping:
-                    time.sleep(self.reconnect_s)
+                    if not self._interruptible_sleep(self.reconnect_s):
+                        return
                     with self._lock:
                         plan = self.plan
                         g = plan.group_for(cam) if plan else None
                         if g is None or self._stream is None:
                             return
+                        if cam in self._cam_to_sid and self.camera_state.get(cam) == "live":
+                            return
+                        src = g.sources[g.camera_ids.index(cam)]
+
+                    # Probe outside the lock so offline cameras never block or poke GStreamer
+                    if self.rtsp_preflight_probe and is_rtsp_source(src):
+                        ok, detail, _ = probe_rtsp_url(src, timeout_s=self.rtsp_probe_timeout_s)
+                        if not ok:
+                            self.on_event(cam, "warning", f"reconnect probe failed ({detail}); retrying in {self.reconnect_s:.0f}s")
+                            continue
+
+                    with self._lock:
+                        plan = self.plan
+                        g = plan.group_for(cam) if plan else None
+                        if self._stopping or g is None or self._stream is None:
+                            return
                         src = g.sources[g.camera_ids.index(cam)]
                         try:
                             self._remove_cam(cam)
-                            sid = self._stream.add_source(src, pipeline=self._pipes[g.network])
-                            self._sid_to_cam[int(sid)] = cam
-                            self._cam_to_sid[cam] = int(sid)
-                            self.camera_state[cam] = "connecting"
+                            pm = self._pipes.get(g.network)
+                            if pm is None:
+                                pm = self._stream.add_pipeline(network=self.network_yaml(g.spec), sources=[src])
+                                self._register_group(PipelineGroup(g.spec, [cam], [src]), pm)
+                            else:
+                                sid = self._stream.add_source(src, pipeline=pm)
+                                self._sid_to_cam[int(sid)] = cam
+                                self._cam_to_sid[cam] = int(sid)
+                                self.camera_state[cam] = "connecting"
                             self.on_event(cam, "info", "reconnected")
                             return
                         except Exception as e:
+                            self.camera_state[cam] = "error"
                             self.on_event(cam, "warning", f"reconnect failed: {e}")
             finally:
                 self._reconnecting.discard(cam)
@@ -1169,6 +1523,7 @@ class VoyagerRuntime(BaseRuntime):
             pass
 
     def stop(self) -> None:
+        self._stopping = True
         with self._lock:
             self._stop_stream()
 

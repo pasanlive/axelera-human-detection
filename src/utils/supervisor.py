@@ -91,6 +91,8 @@ class ProcessSupervisor:
             lines = list(self.output_buffer)
 
         full_text = "\n".join(lines)
+        if "axr_device_connect failed" in full_text or "num_sub_devices" in full_text:
+            return "Metis AIPU device handle collision (axr_device_connect): leaked sub-device from prior pipeline"
         if "axl_dmabuf_xfer failed" in full_text or "DMA transfer failed" in full_text or "DMA Poll error" in full_text:
             return "Axelera DMA transfer failure (DMA-BUF / WR CH0 poll error on RK3588)"
         if "Wait kernel failed with return code -1402" in full_text or "-1402" in full_text:
@@ -101,6 +103,8 @@ class ProcessSupervisor:
             return "Level-Zero C++ exception (L0::Exception) thrown from Metis driver thread"
         if "inplace_addstreamid: meta_key already exists" in full_text:
             return "GStreamer stream ID collision in libinplace_addstreamid.so"
+        if "gst_rtspsrc_retrieve_sdp" in full_text or "Could not open resource for reading and writing" in full_text:
+            return "RTSP camera / NVR connection failed during GStreamer preroll"
         if "std::system_error" in full_text:
             return "C++ std::system_error: Invalid argument / device queue failure"
         if "Segmentation fault" in full_text or "SIGSEGV" in full_text:
@@ -108,15 +112,45 @@ class ProcessSupervisor:
         if "NetworkNotCompiledError" in full_text:
             return "Compiled network file (.ax64) not found for configured model"
 
-        # Fallback to the last non-empty line
+        # Fallback to the last non-empty diagnostic line
         for line in reversed(lines):
             clean = line.strip()
-            if clean and not clean.startswith("[STATUS]") and not clean.startswith("[HINT]"):
+            if (
+                clean
+                and not clean.startswith("[STATUS]")
+                and not clean.startswith("[HINT]")
+                and not clean.startswith("[FATAL] Voyager stream failed to start")
+            ):
                 return clean[:140]
 
         return "Process aborted unexpectedly without stderr diagnostic"
 
-    def recover_hardware(self) -> bool:
+    @staticmethod
+    def _needs_firmware_reload(exit_code: int, sig_name: str, reason: str) -> bool:
+        """Determines whether a crash warrants a Metis AIPU firmware reload.
+
+        Native C++ aborts, signals (SIGABRT/SIGSEGV), Level-Zero/DMA errors, and
+        axr_device_connect failures warrant full hardware recovery. Pure network/RTSP
+        startup errors should NOT needlessly re-flash Metis SRAM firmware.
+        """
+        if exit_code < 0 or exit_code > 128 or sig_name not in ("NONE", ""):
+            return True
+        hw_markers = (
+            "Level-Zero",
+            "-1301",
+            "-1402",
+            "L0::Exception",
+            "axr_device_connect",
+            "DMA",
+            "No devices found",
+            "device count mismatch",
+            "SIGABRT",
+            "SIGSEGV",
+            "std::system_error",
+        )
+        return any(m in reason for m in hw_markers)
+
+    def recover_hardware(self, reload_firmware: bool = True) -> bool:
         """Executes hardware recovery steps to restore Metis AIPU and clear locks."""
         actions_taken = []
         success = True
@@ -156,9 +190,12 @@ class ProcessSupervisor:
         # 3. Use HardwareWatchdog to verify device nodes, PCIe ASPM, single_msi, and driver binding
         try:
             wd = get_watchdog()
-            wd_ok = wd.ensure_device_ready(force=True)
+            wd_ok = wd.ensure_device_ready(force=reload_firmware)
             if wd_ok:
-                actions_taken.append("verified PCIe ASPM policy, single_msi=1, and device nodes")
+                actions_taken.append(
+                    "verified PCIe ASPM, single_msi=1, device nodes"
+                    + (" and reloaded firmware" if reload_firmware else " (skipped firmware reload for non-HW error)")
+                )
             else:
                 actions_taken.append("device readiness check flagged issues")
                 success = False
@@ -290,9 +327,10 @@ class ProcessSupervisor:
                 record_system_stop(reason=f"Maximum restart count ({self.max_restarts}) reached after crash")
                 return exit_code
 
-            # Execute hardware recovery
+            # Execute hardware recovery (only reload AIPU firmware for actual HW/driver crashes)
+            reload_fw = self._needs_firmware_reload(exit_code, sig_name, reason)
             sys.stderr.write("[SUPERVISOR RECOVERY] Executing hardware recovery & PCIe lock clearing...\n")
-            self.recover_hardware()
+            self.recover_hardware(reload_firmware=reload_fw)
 
             # Calculate backoff delay: if system ran stably for >60s, reset delay to initial_backoff_s
             if uptime_s > 60.0:
