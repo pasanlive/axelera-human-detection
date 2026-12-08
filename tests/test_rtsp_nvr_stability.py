@@ -252,8 +252,6 @@ class TestRtspNvrStability(unittest.TestCase):
                         "patch_voyager_input": False,
                         "rtsp_preflight_probe": True,
                         "rtsp_probe_timeout_s": 2.0,
-                        "stagger_nvr_sources": True,
-                        "nvr_stagger_delay_s": 0.05,
                         "reconnect_interval_s": 10.0,
                     },
                     on_result=lambda *a: None,
@@ -285,22 +283,16 @@ class TestRtspNvrStability(unittest.TestCase):
 
                 try:
                     runtime._rebuild(plan)
-                    # Wait briefly for staggered background attachment thread to finish
-                    deadline = time.time() + 2.0
-                    while len(added_sources) < 2 and time.time() < deadline:
-                        time.sleep(0.05)
 
-                    # 1. Only 1 NVR source passed to create_inference_stream (no handshake storm!)
+                    # 1. All 3 reachable NVR channels (ch1, ch2, ch5) passed together to create_inference_stream
                     self.assertEqual(len(created_initial_sources), 1)
-                    self.assertEqual(len(created_initial_sources[0]), 1)
-                    self.assertIn("channel=1", created_initial_sources[0][0])
+                    self.assertEqual(len(created_initial_sources[0]), 3)
+                    self.assertTrue(any("channel=1" in s for s in created_initial_sources[0]))
+                    self.assertTrue(any("channel=2" in s for s in created_initial_sources[0]))
+                    self.assertTrue(any("channel=5" in s for s in created_initial_sources[0]))
+                    self.assertEqual(len(runtime._sid_to_cam), 3)
 
-                    # 2. Healthy remaining NVR channels (ch2, ch5) attached sequentially via add_source
-                    self.assertEqual(len(added_sources), 2)
-                    self.assertTrue(any("channel=2" in s for s in added_sources))
-                    self.assertTrue(any("channel=5" in s for s in added_sources))
-
-                    # 3. Offline channel (cam_03 / ch4) was isolated WITHOUT mutating self.plan!
+                    # 2. Offline channel (cam_03 / ch4) was isolated WITHOUT mutating self.plan!
                     self.assertIsNotNone(runtime.plan.group_for("cam_03"))
                     self.assertEqual(runtime.camera_state.get("cam_03"), "error")
                     self.assertIn("cam_03", runtime._reconnecting)
@@ -309,17 +301,17 @@ class TestRtspNvrStability(unittest.TestCase):
         finally:
             srv.close()
 
-    def test_rebuild_cleans_up_leaked_pipeline_and_promotes_next_camera_on_preroll_error(self):
-        """Verifies iterative _rebuild calls _cleanup_failed_pipeline_elements and promotes cam_02."""
+    def test_rebuild_cleans_up_leaked_pipeline_and_isolates_after_retry(self):
+        """Verifies iterative _rebuild calls _cleanup_failed_pipeline_elements, retries all channels once, then isolates failing channel."""
         attempts = []
         stop_evt = threading.Event()
 
         class FakeStream:
             def __init__(self, srcs):
-                self.pipelines = [SimpleNamespace(sources={0: srcs[0]})]
+                self.pipelines = [SimpleNamespace(sources={i: s for i, s in enumerate(srcs)})]
 
             def add_source(self, src, pipeline=None):
-                return 1
+                return len(self.pipelines[0].sources)
 
             def with_events(self):
                 while not stop_evt.is_set():
@@ -332,7 +324,8 @@ class TestRtspNvrStability(unittest.TestCase):
         def fake_create_stream(**kwargs):
             srcs = list(kwargs["sources"])
             attempts.append(srcs)
-            if len(attempts) == 1:
+            # Fail both initial attempt and first full retry on channel=1 (rtspsrc0)
+            if len(attempts) <= 2:
                 raise RuntimeError(
                     "Error in GStreamer pipeline from an unlinked source : rtspsrc0 "
                     "(location:rtsp://192.168.1.103:554/cam/realmonitor?channel=1&subtype=1): "
@@ -347,14 +340,14 @@ class TestRtspNvrStability(unittest.TestCase):
 
         with patch("src.voyager.sdk.sdk_modules", return_value=fake_sdk), \
              patch.object(VoyagerRuntime, "network_yaml", return_value="/tmp/net.yaml"), \
-             patch("src.voyager.stream_runtime._cleanup_failed_pipeline_elements", return_value=1) as mock_cleanup:
+             patch("src.voyager.stream_runtime._cleanup_failed_pipeline_elements", return_value=1) as mock_cleanup, \
+             patch.object(VoyagerRuntime, "_interruptible_sleep", return_value=True):
             runtime = VoyagerRuntime(
                 {
                     "disable_tracers": True,
                     "patch_voyager_input": False,
                     "rtsp_preflight_probe": False,
-                    "stagger_nvr_sources": True,
-                    "nvr_stagger_delay_s": 0.05,
+                    "stagger_nvr_sources": False,
                     "reconnect_interval_s": 10.0,
                 },
                 on_result=lambda *a: None,
@@ -382,16 +375,38 @@ class TestRtspNvrStability(unittest.TestCase):
             )
             try:
                 runtime._rebuild(plan)
-                # Attempt 1 failed on cam_01 -> cleanup ran -> cam_02 promoted for Attempt 2
-                self.assertEqual(mock_cleanup.call_count, 1)
-                self.assertEqual(len(attempts), 2)
-                self.assertIn("channel=1", attempts[0][0])
-                self.assertIn("channel=2", attempts[1][0])
-                # cam_01 remains in self.plan and is scheduled for reconnect
+                # Attempt 1 & 2 failed on cam_01 -> cleanup ran twice -> Attempt 3 isolated cam_01 and started cam_02
+                self.assertEqual(mock_cleanup.call_count, 2)
+                self.assertEqual(len(attempts), 3)
+                self.assertEqual(len(attempts[0]), 2)
+                self.assertEqual(len(attempts[1]), 2)
+                self.assertEqual(len(attempts[2]), 1)
+                self.assertIn("channel=2", attempts[2][0])
+                # cam_01 remains in self.plan and is scheduled for reconnect (or immediately reconnected in mock)
                 self.assertIsNotNone(runtime.plan.group_for("cam_01"))
-                self.assertIn("cam_01", runtime._reconnecting)
+                self.assertTrue("cam_01" in runtime._reconnecting or "cam_01" in runtime._cam_to_sid)
             finally:
                 runtime.stop()
+
+    def test_preview_compose_grid_renders_2x2_for_four_configured_cameras(self):
+        """Verifies Multi-Grid displays a full 2x2 grid for 4 configured cameras even while 3 are connecting."""
+        import numpy as np
+        from src.render.preview import PreviewHub
+
+        hub = PreviewHub(lambda f, p: f, grid_size=(1280, 720))
+        try:
+            hub.set_camera_order(["cam_01", "cam_02", "cam_03", "cam_04"])
+            # Only cam_01 has delivered a 16:9 frame so far
+            hub._tiles["cam_01"] = np.full((360, 640, 3), 120, dtype=np.uint8)
+            grid = hub.compose_grid()
+            # 2x2 grid of 640x360 tiles -> 1280x720 (NOT collapsed to 1x1 1280x720 single frame)
+            self.assertEqual(grid.shape, (720, 1280, 3))
+            # Top-left quadrant (cam_01) has live pixel value ~120
+            self.assertGreater(float(grid[100, 100].mean()), 100.0)
+            # Top-right quadrant (cam_02 placeholder) is dark placeholder (~24)
+            self.assertLess(float(grid[100, 900].mean()), 60.0)
+        finally:
+            hub.stop()
 
     def test_supervisor_crash_classification_and_conditional_firmware_reload(self):
         """Verifies supervisor classifies axr_device_connect & RTSP errors and avoids unnecessary firmware reload."""

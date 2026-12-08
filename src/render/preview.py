@@ -170,16 +170,19 @@ class PreviewHub:
     def compose_grid(self) -> np.ndarray:
         gw, gh = self.grid_size
         with self._cond:
-            order = [c for c in self._order if c in self._tiles] or list(self._tiles)
-            tiles = [self._tiles[c] for c in order]
-        if not tiles:
+            # Show all configured cameras in Multi-Grid (including placeholders for cameras
+            # still connecting/reconnecting) so a 4-camera setup renders as a 2x2 grid instead
+            # of collapsing to a single 1x1 view if some channels are still initializing.
+            order = list(self._order) if self._order else list(self._tiles)
+            tiles = [(c, self._tiles.get(c)) for c in order]
+        if not tiles or all(t is None for _, t in tiles) and not self._order:
             blank = np.zeros((gh, gw, 3), dtype=np.uint8)
             cv2.putText(blank, "Waiting for camera streams...", (gw // 2 - 220, gh // 2),
                         cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 180, 255), 2, cv2.LINE_AA)
             return blank
         # Determine reference aspect ratio from active tiles (defaulting to standard 16:9)
         aspect_ratio = 16.0 / 9.0
-        for t in tiles:
+        for _, t in tiles:
             if t is not None and hasattr(t, "shape") and t.shape[0] > 0 and t.shape[1] > 0:
                 aspect_ratio = float(t.shape[1]) / float(t.shape[0])
                 break
@@ -192,8 +195,33 @@ class PreviewHub:
         th = max(1, int(round(tw / aspect_ratio)))
         grid = np.zeros((th * rows, tw * cols, 3), dtype=np.uint8)
 
-        for i, t in enumerate(tiles):
+        for i, (cam_id, t) in enumerate(tiles):
+            r, c = divmod(i, cols)
             if t is None or not hasattr(t, "shape") or t.shape[0] == 0 or t.shape[1] == 0:
+                # Render clean dark placeholder cell with camera ID and connecting status
+                x0, y0 = c * tw, r * th
+                grid[y0:y0 + th, x0:x0 + tw] = (24, 24, 28)
+                cv2.rectangle(grid, (x0 + 1, y0 + 1), (x0 + tw - 2, y0 + th - 2), (55, 58, 66), 1)
+                cv2.putText(
+                    grid,
+                    str(cam_id),
+                    (x0 + 16, y0 + 34),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.75,
+                    (220, 225, 235),
+                    2,
+                    cv2.LINE_AA,
+                )
+                cv2.putText(
+                    grid,
+                    "Connecting / Waiting for stream...",
+                    (x0 + 16, y0 + th // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 180, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
                 continue
             if t.ndim == 2:
                 t = cv2.cvtColor(t, cv2.COLOR_GRAY2BGR)
@@ -206,7 +234,6 @@ class PreviewHub:
             nh = max(1, int(round(ih * scale)))
             resized = cv2.resize(t, (nw, nh), interpolation=cv2.INTER_AREA)
 
-            r, c = divmod(i, cols)
             ox = c * tw + (tw - nw) // 2
             oy = r * th + (th - nh) // 2
             grid[oy:oy + nh, ox:ox + nw] = resized

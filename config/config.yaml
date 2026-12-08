@@ -92,8 +92,8 @@ voyager:
   reconnect_interval_s: 5
   rtsp_preflight_probe: true # Pre-flight probe RTSP channels before allocating Metis AIPU cores
   rtsp_probe_timeout_s: 4.0 # Per-channel RTSP DESCRIBE timeout (seconds)
-  stagger_nvr_sources: true # Stagger multi-channel NVR channels via add_source to avoid SDP connection storms
-  nvr_stagger_delay_s: 0.75 # Delay between attaching consecutive channels on the same NVR host:port
+  stagger_nvr_sources: false # Keep false: Voyager SDK 1.6.0 requires passing all active sources to create_inference_stream()
+  nvr_stagger_delay_s: 0.75 # Delay between channels if stagger_nvr_sources is explicitly enabled
   thresholds:
     person_conf: 0.55
     person_nms_iou: 0.45

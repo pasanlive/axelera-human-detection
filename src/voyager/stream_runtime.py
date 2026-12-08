@@ -517,20 +517,10 @@ def _patch_voyager_stream_input() -> None:
                 except Exception as e:
                     print(f"[VOYAGER HW] Could not connect rtspsrc pad-added: {e}")
 
-                def _on_rtspsrc_select_stream(src_elem: Any, num: int, caps: Any) -> bool:
-                    if caps is None:
-                        return True
-                    caps_str = caps.to_string() if hasattr(caps, "to_string") else str(caps)
-                    # Reject audio/application/metadata tracks BEFORE RTSP SETUP so NVRs
-                    # never allocate redundant audio RTP sessions or exhaust channel limits.
-                    if "media=(string)audio" in caps_str or "media=(string)application" in caps_str:
-                        return False
-                    return True
-
-                try:
-                    elem.connect("select-stream", _on_rtspsrc_select_stream)
-                except Exception:
-                    pass
+                # Note: Do NOT hook 'select-stream' to reject audio/secondary tracks.
+                # Dahua/Hikvision/EZVIZ NVRs and cameras can stall on aggregate PLAY if offered
+                # SDP tracks are excluded from RTSP SETUP. Extra tracks (audio, metadata, or
+                # secondary streams) are cleanly absorbed by patched_on_pad_added into fakesink(async=False).
 
             elif inst == "queue":
                 # Leaky downstream queue: allows at most 1 buffer between decoder and AIPU.
@@ -785,7 +775,11 @@ class VoyagerRuntime(BaseRuntime):
         self.disable_tracers = bool(vcfg.get("disable_tracers", False))
         self.rtsp_preflight_probe = bool(vcfg.get("rtsp_preflight_probe", True))
         self.rtsp_probe_timeout_s = float(vcfg.get("rtsp_probe_timeout_s", 4.0))
-        self.stagger_nvr_sources = bool(vcfg.get("stagger_nvr_sources", True))
+        # Default False: Voyager SDK 1.6.0 requires passing all active sources to
+        # create_inference_stream() at initialization so multi-stream GStreamer inputs
+        # and stream_id routing are built for every camera (dynamic add_source on a
+        # 1-source SinglePipeInput pipeline leaves additional channels unrendered).
+        self.stagger_nvr_sources = bool(vcfg.get("stagger_nvr_sources", False))
         self.nvr_stagger_delay_s = float(vcfg.get("nvr_stagger_delay_s", 0.75))
         self.build_opts = build_options_from_config(vcfg)
         rtsp_proto = str(vcfg.get("rtsp_transport", "tcp")).lower()
@@ -1072,6 +1066,12 @@ class VoyagerRuntime(BaseRuntime):
         if self._stopping or not working_groups:
             return
 
+        # Brief settle pause after RTSP pre-flight probing so NVRs close probe sockets
+        # cleanly before GStreamer opens its multi-channel RTSP TCP connections.
+        if self.rtsp_preflight_probe and any(is_rtsp_source(s) for _, pairs in working_groups for _, s in pairs):
+            if not self._interruptible_sleep(0.5):
+                return
+
         # ── Step 2: Split same-host NVR channels into initial + staggered batches ──
         first_group, first_reachable = working_groups[0]
         rest_groups = working_groups[1:]
@@ -1196,8 +1196,19 @@ class VoyagerRuntime(BaseRuntime):
                     return
                 continue
 
-            # Case 3: Transient RTSP preroll error -> isolate failing camera or retry cleanly
+            # Case 3: Transient RTSP preroll error -> retry all channels once, then isolate failing channel
             if any(k in err_str for k in ("Could not open resource", "gst_rtspsrc_retrieve_sdp", "Failed to connect", "unlinked source")):
+                if rtsp_retries < 1:
+                    rtsp_retries += 1
+                    self.on_event(
+                        None,
+                        "warning",
+                        f"RTSP preroll busy ({err_str[:90]}...). Retrying all {len(initial_pairs)} channel(s) cleanly in 2.0s...",
+                    )
+                    if not self._interruptible_sleep(2.0):
+                        return
+                    continue
+
                 failed_idx = None
                 m = _re.search(r"rtspsrc(\d+)", err_str)
                 if m:
@@ -1209,8 +1220,8 @@ class VoyagerRuntime(BaseRuntime):
                             failed_idx = idx
                             break
 
-                # If we have another healthy camera available (either in initial_pairs or staggered_first),
-                # immediately isolate the failed camera and promote the next healthy camera!
+                # If the same channel still fails after a clean retry, isolate ONLY that channel
+                # so all remaining healthy channels run together in the multi-camera pipeline.
                 if failed_idx is not None and failed_idx < len(initial_pairs) and (len(initial_pairs) > 1 or staggered_first):
                     failed_cam, _ = initial_pairs.pop(failed_idx)
                     self.camera_state[failed_cam] = "error"
@@ -1219,7 +1230,7 @@ class VoyagerRuntime(BaseRuntime):
                     self.on_event(
                         failed_cam,
                         "warning",
-                        f"Camera failed GStreamer preroll; isolating to background reconnect: {err_str[:90]}",
+                        f"Camera failed GStreamer preroll after retry; isolating to background reconnect: {err_str[:90]}",
                     )
                     if not initial_pairs and staggered_first:
                         initial_pairs.append(staggered_first.pop(0))
@@ -1291,10 +1302,13 @@ class VoyagerRuntime(BaseRuntime):
         sids = sorted(int(s) for s in pm.sources.keys())
         known = set(self._sid_to_cam)
         new_sids = [s for s in sids if s not in known]
+        mapping = {}
         for cam_id, sid in zip(group.camera_ids, new_sids):
             self._sid_to_cam[sid] = cam_id
             self._cam_to_sid[cam_id] = sid
             self.camera_state[cam_id] = "connecting"
+            mapping[sid] = cam_id
+        print(f"[VOYAGER MAP] Registered {len(mapping)} stream(s) for {group.network}: {mapping}")
 
     def _apply_incremental(self, old: CapacityPlan, new: CapacityPlan) -> None:
         stream = self._stream
