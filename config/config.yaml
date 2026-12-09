@@ -131,6 +131,15 @@ preview:
   max_width: 1280
   jpeg_quality: 75
   display_aspect_ratio: auto # 'auto' corrects anamorphic NVR D1/CIF (704x576, 352x288, 704x480) to 16:9; options: auto, 16:9, 4:3, native
+hdmi:
+  enabled: false # Set true (or pass --hdmi) for direct fullscreen HDMI output alongside Web Dashboard
+  backend: auto # auto (kmssink in headless/console, fullscreen window on desktop) | kms | window
+  resolution: [1920, 1080] # Output resolution [width, height] or null to auto-detect from HDMI EDID
+  fps: 12 # HDMI refresh rate (zero-JPEG raw frames from PreviewHub, no extra AIPU load)
+  view: grid # 'grid' for multi-camera grid or a specific camera ID (e.g. 'cam_01')
+  fullscreen: true
+  connector_id: null # Optional DRM connector ID for kmssink (null = auto-detect connected HDMI)
+  driver_name: null # Optional DRM driver name for kmssink (e.g. 'rockchip'; null = auto)
 visualization:
   draw_boxes: true
   draw_faces: true

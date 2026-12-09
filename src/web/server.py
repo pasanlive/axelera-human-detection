@@ -502,6 +502,7 @@ class WebServer:
             "capacity": p.get_capacity_plan(),
             "models": p.get_models_status(),
             "preview_aspect_ratio": getattr(p.preview, "default_aspect_ratio", "auto"),
+            "hdmi": p.get_hdmi_status() if hasattr(p, "get_hdmi_status") else None,
         }
 
     def _sync_visualizer(self, model_id: str, enabled: bool):
@@ -526,6 +527,15 @@ class WebServer:
                 p.config.setdefault("preview", {})["display_aspect_ratio"] = applied
                 self._persist({"preview": {"display_aspect_ratio": applied}})
                 return 200, {"success": True, "aspect_ratio": applied}
+            if method == "GET" and path == "/api/hdmi":
+                return 200, p.get_hdmi_status()
+            if method == "POST" and path == "/api/hdmi":
+                status = p.configure_hdmi(
+                    enabled=body.get("enabled"),
+                    view=body.get("view"),
+                )
+                self._persist({"hdmi": {"enabled": status["enabled"], "view": status["view"]}})
+                return 200, {"success": True, "hdmi": status}
             if method == "GET" and path == "/api/models":
                 return 200, {"models": p.get_models_status()}
             if method == "POST" and path == "/api/models/toggle":

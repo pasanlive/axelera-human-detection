@@ -100,6 +100,9 @@ def main():
     parser.add_argument("--mvm-limit", type=str, default=None, help="Override MVM utilization limit percentage (e.g. 40, 50, 100, or none)")
     parser.add_argument("--aipu-cores", type=int, default=None, help="Override number of AIPU cores (1, 2, or 4)")
     parser.add_argument("--headless", action="store_true", help="Run in strict headless mode (unsets DISPLAY and disables GUI probes)")
+    parser.add_argument("--hdmi", action="store_true", help="Enable direct fullscreen HDMI video output (via DRM/KMS kmssink or desktop window)")
+    parser.add_argument("--hdmi-backend", type=str, choices=["auto", "kms", "window"], default=None, help="Override HDMI output backend (auto, kms, or window)")
+    parser.add_argument("--hdmi-view", type=str, default=None, help="HDMI view target: 'grid' (default) or a specific camera ID")
     parser.add_argument("--web", action="store_true", default=False, help="Enable local network web dashboard interface")
     parser.add_argument("--no-web", action="store_true", help="Disable web dashboard interface")
     parser.add_argument("--host", type=str, default=None, help="Web server host IP address")
@@ -178,6 +181,15 @@ def main():
         print(f"[DIAG] AIPU cores override: {args.aipu_cores}")
     if args.headless:
         print("[DIAG] Strict headless mode active (DISPLAY disabled)")
+    if args.hdmi:
+        config.setdefault("hdmi", {})["enabled"] = True
+        print("[HDMI] Direct HDMI output enabled via CLI (--hdmi)")
+    if args.hdmi_backend:
+        config.setdefault("hdmi", {})["backend"] = args.hdmi_backend
+        print(f"[HDMI] Backend override: {args.hdmi_backend}")
+    if args.hdmi_view:
+        config.setdefault("hdmi", {})["view"] = args.hdmi_view
+        print(f"[HDMI] View override: {args.hdmi_view}")
 
     if args.enroll:
         if not args.image:

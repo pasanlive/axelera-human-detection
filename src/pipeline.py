@@ -191,6 +191,10 @@ class MultiCameraPipeline:
             display_aspect_ratio=pv.get("display_aspect_ratio", "auto"),
         )
 
+        # ── Direct HDMI Output (DRM/KMS kmssink or Desktop Fullscreen Window) ─
+        from src.render.hdmi_output import HdmiDisplayOutput
+        self.hdmi = HdmiDisplayOutput(self.preview, config.get("hdmi", {}))
+
         # ── Runtime state ────────────────────────────────────────────────────
         self._state_lock = threading.RLock()
         self._latest: Dict[str, Dict[str, Any]] = {}  # cam -> {persons, faces, plates, ts}
@@ -1145,6 +1149,23 @@ class MultiCameraPipeline:
     # Lifecycle
     # ─────────────────────────────────────────────────────────────────────────
 
+    def get_hdmi_status(self) -> Dict[str, Any]:
+        return self.hdmi.status()
+
+    def configure_hdmi(self, enabled: Optional[bool] = None, view: Optional[str] = None) -> Dict[str, Any]:
+        """Enables/disables HDMI display output or switches the live HDMI view ('grid' or cam_id)."""
+        if view is not None:
+            self.hdmi.set_view(view)
+            self.config.setdefault("hdmi", {})["view"] = self.hdmi.view
+        if enabled is not None:
+            en = bool(enabled)
+            self.config.setdefault("hdmi", {})["enabled"] = en
+            if en and self.is_running:
+                self.hdmi.start()
+            elif not en:
+                self.hdmi.stop()
+        return self.hdmi.status()
+
     def start(self):
         """Plans capacity and starts the inference runtime."""
         self.is_running = True
@@ -1158,12 +1179,18 @@ class MultiCameraPipeline:
         self._replan_thread.start()
         self._result_worker_thread = threading.Thread(target=self._result_consumer_loop, name="pipeline_worker", daemon=True)
         self._result_worker_thread.start()
+        if self.hdmi.enabled and not self.simulate:
+            self.hdmi.start()
         print("[PIPELINE SUCCESS] System initialized and actively processing streams.")
 
     def stop(self):
         """Stops the processing pipeline."""
         self.is_running = False
         self._replan_evt.set()
+        try:
+            self.hdmi.stop()
+        except Exception:
+            pass
         try:
             self._result_queue.put_nowait(None)
         except Exception:

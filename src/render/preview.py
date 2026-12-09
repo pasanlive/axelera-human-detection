@@ -207,11 +207,16 @@ class PreviewHub:
         self._dar_logged: Dict[str, Tuple[int, int, str]] = {}
 
         self._viewers: Counter = Counter()
+        self._raw_viewers: Counter = Counter()
         self._last_capture: Dict[str, float] = {}
         self._pending: Dict[str, Tuple[np.ndarray, Dict[str, Any]]] = {}
         self._tiles: Dict[str, np.ndarray] = {}  # latest rendered (downscaled) frame per camera
         self._jpegs: Dict[str, Tuple[int, bytes]] = {}  # key -> (seq, jpeg)
+        self._raw_frames: Dict[str, Tuple[int, np.ndarray]] = {}  # key -> (seq, bgr ndarray)
+        self._raw_grid_fps: float = max(self.grid_fps, 12.0)
+        self._raw_grid_size: Optional[Tuple[int, int]] = None
         self._seq = 0
+        self._raw_seq = 0
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._order: list = []  # camera display order for the grid
@@ -231,7 +236,33 @@ class PreviewHub:
 
     def viewer_count(self, key: Optional[str] = None) -> int:
         with self._cond:
-            return sum(self._viewers.values()) if key is None else self._viewers.get(key, 0)
+            if key is None:
+                return sum(self._viewers.values()) + sum(self._raw_viewers.values())
+            return self._viewers.get(key, 0) + self._raw_viewers.get(key, 0)
+
+    def acquire_raw(
+        self,
+        key: str,
+        fps: Optional[float] = None,
+        grid_size: Optional[Tuple[int, int]] = None,
+    ) -> None:
+        """Registers a zero-JPEG raw BGR frame consumer (e.g. HDMI display output)."""
+        with self._cond:
+            self._raw_viewers[key] += 1
+            if fps is not None and fps > 0:
+                self._raw_grid_fps = max(1.0, float(fps))
+            if grid_size is not None and len(grid_size) == 2:
+                self._raw_grid_size = (int(grid_size[0]), int(grid_size[1]))
+            self._cond.notify_all()
+
+    def release_raw(self, key: str) -> None:
+        """Unregisters a raw BGR frame consumer."""
+        with self._cond:
+            self._raw_viewers[key] -= 1
+            if self._raw_viewers[key] <= 0:
+                self._raw_viewers.pop(key, None)
+            if not self._raw_viewers:
+                self._raw_grid_size = None
 
     def set_camera_order(self, cam_ids) -> None:
         with self._cond:
@@ -257,11 +288,16 @@ class PreviewHub:
     def wants_frame(self, cam_id: str, now: Optional[float] = None) -> bool:
         now = now or time.time()
         with self._cond:
-            direct = self._viewers.get(cam_id, 0) > 0
-            grid = self._viewers.get(GRID, 0) > 0
-            if not (direct or grid):
+            direct = (self._viewers.get(cam_id, 0) + self._raw_viewers.get(cam_id, 0)) > 0
+            grid_http = self._viewers.get(GRID, 0) > 0
+            grid_raw = self._raw_viewers.get(GRID, 0) > 0
+            if not (direct or grid_http or grid_raw):
                 return False
-            interval = 1.0 / (self.preview_fps if direct else self.grid_fps)
+            if direct:
+                target_fps = max(self.preview_fps, self._raw_grid_fps if self._raw_viewers.get(cam_id, 0) > 0 else 0.0)
+            else:
+                target_fps = max(self.grid_fps if grid_http else 0.0, self._raw_grid_fps if grid_raw else 0.0)
+            interval = 1.0 / max(0.5, target_fps)
             if now - self._last_capture.get(cam_id, 0.0) < interval:
                 return False
             self._last_capture[cam_id] = now
@@ -282,6 +318,25 @@ class PreviewHub:
         with self._cond:
             while not self._stop.is_set():
                 item = self._jpegs.get(key)
+                if item is not None and item[0] != last_seq:
+                    return item
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(remaining)
+        return None
+
+    def latest_frame(self, key: str = GRID) -> Optional[Tuple[int, np.ndarray]]:
+        """Returns the latest raw BGR ndarray (seq, frame) without JPEG encoding."""
+        with self._cond:
+            return self._raw_frames.get(key)
+
+    def wait_next_frame(self, key: str = GRID, last_seq: int = -1, timeout: float = 0.5) -> Optional[Tuple[int, np.ndarray]]:
+        """Waits for the next raw BGR ndarray for a local display consumer (e.g. HDMI)."""
+        deadline = time.time() + timeout
+        with self._cond:
+            while not self._stop.is_set():
+                item = self._raw_frames.get(key)
                 if item is not None and item[0] != last_seq:
                     return item
                 remaining = deadline - time.time()
@@ -320,14 +375,27 @@ class PreviewHub:
             self._jpegs[key] = (self._seq, jpeg)
             self._cond.notify_all()
 
+    def _publish_raw(self, key: str, frame: Optional[np.ndarray]) -> None:
+        if frame is None:
+            return
+        with self._cond:
+            self._raw_seq += 1
+            self._raw_frames[key] = (self._raw_seq, frame)
+            self._cond.notify_all()
+
     def _loop(self) -> None:
-        last_grid = 0.0
+        last_grid_http = 0.0
+        last_grid_raw = 0.0
         while not self._stop.is_set():
             with self._cond:
+                wait_fps = max(self.grid_fps, self._raw_grid_fps if self._raw_viewers else 0.0)
                 if not self._pending:
-                    self._cond.wait(timeout=1.0 / self.grid_fps)
+                    self._cond.wait(timeout=1.0 / max(1.0, wait_fps))
                 pending, self._pending = self._pending, {}
                 direct = {k for k, v in self._viewers.items() if v > 0}
+                raw_direct = {k for k, v in self._raw_viewers.items() if v > 0}
+                raw_grid_size = self._raw_grid_size
+                raw_grid_fps = self._raw_grid_fps
             for cam_id, (frame, packet) in pending.items():
                 try:
                     dar_mode = self._camera_aspect_ratios.get(cam_id, self.default_aspect_ratio)
@@ -341,25 +409,43 @@ class PreviewHub:
                             print(f"[PREVIEW DAR] {cam_id}: corrected {orig_w}x{orig_h} ({orig_w/orig_h:.2f}:1) -> {new_w}x{new_h} ({new_w/new_h:.2f}:1, mode={dar_mode})")
                     rendered = self.renderer(dar_frame, dar_packet)
                     h, w = rendered.shape[:2]
-                    if w > self.max_width:
-                        rendered = cv2.resize(rendered, (self.max_width, int(h * self.max_width / w)),
+                    max_w = max(self.max_width, raw_grid_size[0] if raw_grid_size else 0)
+                    if w > max_w:
+                        rendered = cv2.resize(rendered, (max_w, int(h * max_w / w)),
                                               interpolation=cv2.INTER_AREA)
                     with self._cond:
                         self._tiles[cam_id] = rendered
+                    if cam_id in raw_direct:
+                        self._publish_raw(cam_id, rendered)
                     if cam_id in direct:
                         self._publish(cam_id, self._encode(rendered))
                 except Exception as e:  # never kill the render thread
                     print(f"[PREVIEW] render error for {cam_id}: {e}")
             now = time.time()
-            if GRID in direct and now - last_grid >= 1.0 / self.grid_fps:
-                last_grid = now
+            want_http_grid = GRID in direct and (now - last_grid_http >= 1.0 / self.grid_fps)
+            want_raw_grid = GRID in raw_direct and (now - last_grid_raw >= 1.0 / max(1.0, raw_grid_fps))
+            if want_http_grid or want_raw_grid:
                 try:
-                    self._publish(GRID, self._encode(self.compose_grid()))
+                    # Compose once if sizes match; otherwise compose at each target resolution
+                    if want_raw_grid:
+                        last_grid_raw = now
+                        raw_grid = self.compose_grid(target_size=raw_grid_size)
+                        self._publish_raw(GRID, raw_grid)
+                        if want_http_grid:
+                            last_grid_http = now
+                            if raw_grid_size is None or raw_grid_size == self.grid_size:
+                                self._publish(GRID, self._encode(raw_grid))
+                            else:
+                                http_grid = cv2.resize(raw_grid, self.grid_size, interpolation=cv2.INTER_AREA)
+                                self._publish(GRID, self._encode(http_grid))
+                    elif want_http_grid:
+                        last_grid_http = now
+                        self._publish(GRID, self._encode(self.compose_grid()))
                 except Exception as e:
                     print(f"[PREVIEW] compose_grid error: {e}")
 
-    def compose_grid(self) -> np.ndarray:
-        gw, gh = self.grid_size
+    def compose_grid(self, target_size: Optional[Tuple[int, int]] = None) -> np.ndarray:
+        gw, gh = target_size if (target_size and target_size[0] > 0 and target_size[1] > 0) else self.grid_size
         with self._cond:
             # Show all configured cameras in Multi-Grid (including placeholders for cameras
             # still connecting/reconnecting) so a 4-camera setup renders as a 2x2 grid instead
