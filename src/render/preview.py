@@ -25,17 +25,167 @@ import numpy as np
 
 GRID = "grid"
 
+# Standard anamorphic CCTV / NVR / DVR sub-stream resolutions (PAL & NTSC D1/4CIF/CIF/960H)
+# that encode 16:9 widescreen sensors into non-square pixel buffers.
+ANAMORPHIC_CCTV_RES = frozenset({
+    (704, 576), (720, 576), (352, 288), (960, 576),  # PAL D1 / 4CIF / CIF / 960H (1.222:1)
+    (704, 480), (720, 480), (352, 240), (960, 480),  # NTSC D1 / 4CIF / CIF / 960H (1.467:1)
+})
+
+
+def resolve_display_aspect_ratio(width: int, height: int, mode: Optional[str] = "auto") -> Optional[float]:
+    """Resolves the target Display Aspect Ratio (DAR) for a decoded frame.
+
+    Args:
+        width: Decoded frame width in pixels.
+        height: Decoded frame height in pixels.
+        mode:
+            - "auto" (default): Automatically corrects anamorphic NVR/DVR D1/CIF/960H
+              resolutions (e.g. 704x576, 352x288, 704x480) to 16:9 widescreen while
+              leaving native square-pixel resolutions (1920x1080, 640x360, 640x480) untouched.
+            - "16:9", "4:3", "W:H", or numeric float: Forces that display aspect ratio.
+            - "native", "1:1", "off", "none": Disables aspect ratio correction.
+    Returns:
+        Target width/height ratio float, or None if no correction should be applied.
+    """
+    if width <= 0 or height <= 0:
+        return None
+    if mode is None:
+        mode_str = "auto"
+    elif isinstance(mode, (int, float)):
+        return float(mode) if float(mode) > 0.1 else None
+    else:
+        mode_str = str(mode).strip().lower()
+
+    if mode_str in ("", "auto"):
+        if (int(width), int(height)) in ANAMORPHIC_CCTV_RES:
+            return 16.0 / 9.0
+        return None
+    if mode_str in ("native", "1:1", "off", "none", "false"):
+        return None
+    if ":" in mode_str:
+        parts = mode_str.split(":", 1)
+        try:
+            num, den = float(parts[0]), float(parts[1])
+            if num > 0 and den > 0:
+                return num / den
+        except ValueError:
+            return None
+    try:
+        val = float(mode_str)
+        return val if val > 0.1 else None
+    except ValueError:
+        return None
+
+
+def _scale_bbox_x(bbox: Any, sx: float) -> Any:
+    """Scales pixel-space [x1, y1, x2, y2] horizontally by sx (leaves normalized boxes <=1.05 untouched)."""
+    if bbox is None or len(bbox) != 4:
+        return bbox
+    try:
+        if max(float(v) for v in bbox) <= 1.05:
+            return list(bbox)
+        return [float(bbox[0]) * sx, float(bbox[1]), float(bbox[2]) * sx, float(bbox[3])]
+    except Exception:
+        return bbox
+
+
+def apply_dar_correction(
+    frame: np.ndarray,
+    packet: Dict[str, Any],
+    mode: Optional[str] = "auto",
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Unsquishes anamorphic NVR frames horizontally to their target DAR *before* overlay drawing.
+
+    Scaling the video frame and pixel-space overlay coordinates before Visualizer.draw_frame()
+    guarantees crisp, undistorted text labels, bounding boxes, and pose skeletons.
+    """
+    if frame is None or not hasattr(frame, "shape") or frame.ndim < 2:
+        return frame, packet
+    h, w = frame.shape[:2]
+    target_dar = resolve_display_aspect_ratio(w, h, mode)
+    if target_dar is None:
+        return frame, packet
+
+    native_dar = float(w) / float(h)
+    if abs(native_dar - target_dar) / target_dar < 0.03:
+        return frame, packet
+
+    target_w = int(round(h * target_dar))
+    if target_w % 2 != 0:
+        target_w += 1
+    if target_w <= 0 or target_w == w:
+        return frame, packet
+
+    sx = float(target_w) / float(w)
+    interp = cv2.INTER_LINEAR if target_w > w else cv2.INTER_AREA
+    corrected_frame = cv2.resize(frame, (target_w, h), interpolation=interp)
+
+    if not packet:
+        return corrected_frame, packet
+
+    scaled_pkt = dict(packet)
+
+    if scaled_pkt.get("detections"):
+        scaled_pkt["detections"] = [
+            dict(d, bbox=_scale_bbox_x(d.get("bbox"), sx))
+            for d in scaled_pkt["detections"]
+        ]
+
+    if scaled_pkt.get("faces"):
+        scaled_pkt["faces"] = [
+            dict(f, bbox=_scale_bbox_x(f.get("bbox"), sx))
+            for f in scaled_pkt["faces"]
+        ]
+
+    if scaled_pkt.get("plates"):
+        scaled_pkt["plates"] = [
+            dict(p, bbox=_scale_bbox_x(p.get("bbox"), sx))
+            for p in scaled_pkt["plates"]
+        ]
+
+    if scaled_pkt.get("poses"):
+        new_poses = []
+        for pose in scaled_pkt["poses"]:
+            kpts = pose.get("keypoints") if isinstance(pose, dict) else None
+            if kpts is not None:
+                try:
+                    arr = np.asarray(kpts, dtype=np.float32).copy()
+                    if arr.ndim == 2 and arr.shape[1] >= 2 and float(np.max(arr[:, :2])) > 1.05:
+                        arr[:, 0] *= sx
+                    new_poses.append(dict(pose, keypoints=arr))
+                    continue
+                except Exception:
+                    pass
+            new_poses.append(pose)
+        scaled_pkt["poses"] = new_poses
+
+    if scaled_pkt.get("zones"):
+        new_zones = []
+        for z in scaled_pkt["zones"]:
+            pts = z.get("points")
+            if pts:
+                new_zones.append(dict(z, points=[[int(round(pt[0] * sx)), int(pt[1])] for pt in pts]))
+            else:
+                new_zones.append(z)
+        scaled_pkt["zones"] = new_zones
+
+    return corrected_frame, scaled_pkt
+
 
 class PreviewHub:
     def __init__(self, renderer: Callable[[np.ndarray, Dict[str, Any]], np.ndarray],
                  preview_fps: float = 12.0, grid_fps: float = 6.0, max_width: int = 1280,
-                 grid_size: Tuple[int, int] = (1280, 720), jpeg_quality: int = 75):
+                 grid_size: Tuple[int, int] = (1280, 720), jpeg_quality: int = 75,
+                 display_aspect_ratio: str = "auto"):
         self.renderer = renderer
         self.preview_fps = max(0.5, float(preview_fps))
         self.grid_fps = max(0.5, float(grid_fps))
         self.max_width = int(max_width)
         self.grid_size = grid_size
         self.jpeg_quality = int(jpeg_quality)
+        self.default_aspect_ratio = display_aspect_ratio or "auto"
+        self._camera_aspect_ratios: Dict[str, str] = {}
 
         self._viewers: Counter = Counter()
         self._last_capture: Dict[str, float] = {}
@@ -70,6 +220,10 @@ class PreviewHub:
             for k in [k for k in self._tiles if k not in self._order]:
                 self._tiles.pop(k, None)
                 self._jpegs.pop(k, None)
+
+    def set_camera_aspect_ratios(self, mapping: Dict[str, str]) -> None:
+        with self._cond:
+            self._camera_aspect_ratios = {str(k): str(v) for k, v in (mapping or {}).items() if v}
 
     # ── producer side (inference consumer thread) ───────────────────────────
     def wants_frame(self, cam_id: str, now: Optional[float] = None) -> bool:
@@ -148,7 +302,9 @@ class PreviewHub:
                 direct = {k for k, v in self._viewers.items() if v > 0}
             for cam_id, (frame, packet) in pending.items():
                 try:
-                    rendered = self.renderer(frame, packet)
+                    dar_mode = self._camera_aspect_ratios.get(cam_id, self.default_aspect_ratio)
+                    dar_frame, dar_packet = apply_dar_correction(frame, packet, mode=dar_mode)
+                    rendered = self.renderer(dar_frame, dar_packet)
                     h, w = rendered.shape[:2]
                     if w > self.max_width:
                         rendered = cv2.resize(rendered, (self.max_width, int(h * self.max_width / w)),

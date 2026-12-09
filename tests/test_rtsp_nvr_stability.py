@@ -459,6 +459,49 @@ class TestRtspNvrStability(unittest.TestCase):
             self.assertIn("WP-9999", db.unique_plates)
             db.close()
 
+    def test_anamorphic_dar_correction_for_nvr_streams(self):
+        """Verifies PAL/NTSC D1/CIF NVR frames auto-correct to 16:9 with crisp overlay coordinate scaling."""
+        import numpy as np
+        from src.render.preview import apply_dar_correction, resolve_display_aspect_ratio
+
+        # PAL D1 (704x576), PAL CIF (352x288), NTSC D1 (704x480) -> auto 16:9
+        self.assertAlmostEqual(resolve_display_aspect_ratio(704, 576, "auto"), 16.0 / 9.0, places=4)
+        self.assertAlmostEqual(resolve_display_aspect_ratio(352, 288, "auto"), 16.0 / 9.0, places=4)
+        self.assertAlmostEqual(resolve_display_aspect_ratio(704, 480, "auto"), 16.0 / 9.0, places=4)
+
+        # Native square-pixel streams untouched in auto mode
+        self.assertIsNone(resolve_display_aspect_ratio(1920, 1080, "auto"))
+        self.assertIsNone(resolve_display_aspect_ratio(640, 360, "auto"))
+        self.assertIsNone(resolve_display_aspect_ratio(640, 480, "auto"))
+
+        # Explicit overrides
+        self.assertIsNone(resolve_display_aspect_ratio(704, 576, "native"))
+        self.assertAlmostEqual(resolve_display_aspect_ratio(640, 480, "16:9"), 16.0 / 9.0, places=4)
+        self.assertAlmostEqual(resolve_display_aspect_ratio(704, 576, "4:3"), 4.0 / 3.0, places=4)
+
+        # Apply DAR correction to a 704x576 PAL D1 frame + pixel-space and normalized overlays
+        pal_frame = np.zeros((576, 704, 3), dtype=np.uint8)
+        pkt = {
+            "detections": [{"bbox": [100.0, 100.0, 200.0, 300.0], "confidence": 0.9, "track_id": 1}],
+            "faces": [{"bbox": [0.2, 0.2, 0.3, 0.4], "name": "Alice", "similarity": 0.85}],  # normalized!
+            "plates": [{"bbox": [300.0, 400.0, 400.0, 440.0], "plate_text": "CAB-1234"}],
+            "poses": [{"keypoints": np.array([[150.0, 200.0, 0.95]], dtype=np.float32)}],
+            "zones": [{"id": "z1", "points": [[352, 100], [352, 500]]}],
+        }
+        out_frame, out_pkt = apply_dar_correction(pal_frame, pkt, mode="auto")
+        # 576 * 16/9 = 1024 -> 1024x576 widescreen!
+        self.assertEqual(out_frame.shape, (576, 1024, 3))
+        sx = 1024.0 / 704.0
+        # Pixel boxes scaled horizontally, Y untouched
+        self.assertAlmostEqual(out_pkt["detections"][0]["bbox"][0], 100.0 * sx, places=2)
+        self.assertAlmostEqual(out_pkt["detections"][0]["bbox"][1], 100.0, places=2)
+        self.assertAlmostEqual(out_pkt["detections"][0]["bbox"][2], 200.0 * sx, places=2)
+        # Normalized face box untouched
+        self.assertEqual(out_pkt["faces"][0]["bbox"], [0.2, 0.2, 0.3, 0.4])
+        # Pose keypoints and zone points scaled horizontally
+        self.assertAlmostEqual(float(out_pkt["poses"][0]["keypoints"][0, 0]), 150.0 * sx, places=1)
+        self.assertEqual(out_pkt["zones"][0]["points"][0][0], int(round(352 * sx)))
+
 
 if __name__ == "__main__":
     unittest.main()

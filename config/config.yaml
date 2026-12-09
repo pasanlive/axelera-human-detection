@@ -130,6 +130,7 @@ preview:
   grid_fps: 6
   max_width: 1280
   jpeg_quality: 75
+  display_aspect_ratio: auto # 'auto' corrects anamorphic NVR D1/CIF (704x576, 352x288, 704x480) to 16:9; options: auto, 16:9, 4:3, native
 visualization:
   draw_boxes: true
   draw_faces: true

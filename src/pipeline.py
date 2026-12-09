@@ -188,6 +188,7 @@ class MultiCameraPipeline:
             renderer=lambda frame, packet: self.visualizer.draw_frame(frame=frame, **packet),
             preview_fps=pv.get("fps", 12), grid_fps=pv.get("grid_fps", 6),
             max_width=pv.get("max_width", 1280), jpeg_quality=pv.get("jpeg_quality", 75),
+            display_aspect_ratio=pv.get("display_aspect_ratio", "auto"),
         )
 
         # ── Runtime state ────────────────────────────────────────────────────
@@ -339,6 +340,11 @@ class MultiCameraPipeline:
             prev = self.plan
             self.plan = plan
             self.preview.set_camera_order([c.id for c in self.camera_specs()])
+            self.preview.set_camera_aspect_ratios({
+                c["id"]: c["display_aspect_ratio"]
+                for c in self._camera_cfgs(False)
+                if c.get("display_aspect_ratio")
+            })
             if plan.overloaded:
                 self._on_event(None, "warning", "Capacity overloaded: " + "; ".join(plan.reasons))
             if self.is_running and (prev is None or prev.signature != plan.signature):
@@ -606,6 +612,17 @@ class MultiCameraPipeline:
             # 3. Minimum pixel dimensions
             # 4. Body association: if require_person_body is True, face must belong to a detected person
             #    or have high detection confidence (>= 0.82) to avoid background texture false positives
+            # Compute horizontal DAR scale factor so anamorphic NVR sub-streams (e.g. 704x576 PAL D1)
+            # do not falsely fail face aspect-ratio checks due to horizontal pixel compression.
+            from src.render.preview import resolve_display_aspect_ratio
+            fw_ar, fh_ar = fa.frame_size if (fa.frame_size and fa.frame_size[0] > 0) else (0, 0)
+            face_dar_sx = 1.0
+            if fw_ar > 0 and fh_ar > 0:
+                cam_dar_mode = self.preview._camera_aspect_ratios.get(cam_id, self.preview.default_aspect_ratio)
+                target_dar = resolve_display_aspect_ratio(fw_ar, fh_ar, cam_dar_mode)
+                if target_dar is not None:
+                    face_dar_sx = target_dar / (float(fw_ar) / float(fh_ar))
+
             valid_faces = []
             for f in fa.faces:
                 conf = float(f.get("confidence", 0.0))
@@ -615,7 +632,7 @@ class MultiCameraPipeline:
                 h_f = f["bbox"][3] - f["bbox"][1]
                 if w_f <= 0 or h_f <= 0:
                     continue
-                aspect = float(w_f / h_f)
+                aspect = float((w_f * face_dar_sx) / h_f)
                 if aspect < 0.48 or aspect > 1.42:
                     continue
                 if self.require_person_body and f.get("person_index") is None and conf < 0.82:
