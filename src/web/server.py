@@ -501,6 +501,7 @@ class WebServer:
             "telemetry": get_system_telemetry(p),
             "capacity": p.get_capacity_plan(),
             "models": p.get_models_status(),
+            "preview_aspect_ratio": getattr(p.preview, "default_aspect_ratio", "auto"),
         }
 
     def _sync_visualizer(self, model_id: str, enabled: bool):
@@ -519,6 +520,12 @@ class WebServer:
             # ── status / models ─────────────────────────────────────────────
             if method == "GET" and path == "/api/status":
                 return 200, self._status_payload()
+            if method == "POST" and path == "/api/preview/aspect_ratio":
+                mode = str(body.get("aspect_ratio", "auto")).strip().lower()
+                applied = p.preview.set_default_aspect_ratio(mode)
+                p.config.setdefault("preview", {})["display_aspect_ratio"] = applied
+                self._persist({"preview": {"display_aspect_ratio": applied}})
+                return 200, {"success": True, "aspect_ratio": applied}
             if method == "GET" and path == "/api/models":
                 return 200, {"models": p.get_models_status()}
             if method == "POST" and path == "/api/models/toggle":

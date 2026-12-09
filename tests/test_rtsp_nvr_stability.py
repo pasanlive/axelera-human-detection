@@ -464,6 +464,13 @@ class TestRtspNvrStability(unittest.TestCase):
         import numpy as np
         from src.render.preview import apply_dar_correction, resolve_display_aspect_ratio
 
+        # Half-horizontal "Lite / N" formats (8:9 = 0.889): 720N, 1080N, 4M-N, 5M-N -> auto 16:9
+        self.assertAlmostEqual(resolve_display_aspect_ratio(640, 720, "auto"), 16.0 / 9.0, places=4)
+        self.assertAlmostEqual(resolve_display_aspect_ratio(960, 1080, "auto"), 16.0 / 9.0, places=4)
+        self.assertAlmostEqual(resolve_display_aspect_ratio(1280, 1440, "auto"), 16.0 / 9.0, places=4)
+        self.assertAlmostEqual(resolve_display_aspect_ratio(320, 360, "auto"), 16.0 / 9.0, places=4)
+        self.assertAlmostEqual(resolve_display_aspect_ratio(1296, 1944, "auto"), 16.0 / 9.0, places=4)
+
         # PAL D1 (704x576), PAL CIF (352x288), NTSC D1 (704x480) -> auto 16:9
         self.assertAlmostEqual(resolve_display_aspect_ratio(704, 576, "auto"), 16.0 / 9.0, places=4)
         self.assertAlmostEqual(resolve_display_aspect_ratio(352, 288, "auto"), 16.0 / 9.0, places=4)
@@ -471,8 +478,14 @@ class TestRtspNvrStability(unittest.TestCase):
 
         # Native square-pixel streams untouched in auto mode
         self.assertIsNone(resolve_display_aspect_ratio(1920, 1080, "auto"))
+        self.assertIsNone(resolve_display_aspect_ratio(1280, 720, "auto"))
         self.assertIsNone(resolve_display_aspect_ratio(640, 360, "auto"))
         self.assertIsNone(resolve_display_aspect_ratio(640, 480, "auto"))
+
+        # Verify 720N (640x720) unsquishes to exact 1280x720 (2.0x horizontal)
+        n720_frame = np.zeros((720, 640, 3), dtype=np.uint8)
+        out_720, _ = apply_dar_correction(n720_frame, {}, mode="auto")
+        self.assertEqual(out_720.shape, (720, 1280, 3))
 
         # Explicit overrides
         self.assertIsNone(resolve_display_aspect_ratio(704, 576, "native"))

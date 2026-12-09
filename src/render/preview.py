@@ -25,11 +25,21 @@ import numpy as np
 
 GRID = "grid"
 
-# Standard anamorphic CCTV / NVR / DVR sub-stream resolutions (PAL & NTSC D1/4CIF/CIF/960H)
-# that encode 16:9 widescreen sensors into non-square pixel buffers.
+# Standard anamorphic CCTV / NVR / DVR resolutions (non-square pixels encoded from 16:9 sensors):
+# - Half-horizontal "Lite / N" formats (SAR 2:1, pixel ratio 8:9 = 0.889): 720N, 1080N, 4M-N
+# - 5M-N / Half-D1 formats (pixel ratio ~0.61–0.67)
+# - PAL & NTSC D1 / 4CIF / CIF / 960H sub-streams (pixel ratio 1.222 / 1.467)
 ANAMORPHIC_CCTV_RES = frozenset({
-    (704, 576), (720, 576), (352, 288), (960, 576),  # PAL D1 / 4CIF / CIF / 960H (1.222:1)
-    (704, 480), (720, 480), (352, 240), (960, 480),  # NTSC D1 / 4CIF / CIF / 960H (1.467:1)
+    # Half-horizontal 16:9 ("N" / Lite DVR/NVR modes, pixel ratio 0.889:1)
+    (320, 360), (480, 540), (640, 720), (640, 728),
+    (960, 1080), (960, 1088), (944, 1080), (928, 1080),
+    (1280, 1440), (1024, 1536),
+    # 5M-N & Half-D1 (pixel ratio 0.61–0.67:1)
+    (1296, 1944), (1280, 1944), (352, 576), (352, 480),
+    # PAL D1 / 4CIF / CIF / 960H (pixel ratio 1.222:1 / 1.667:1)
+    (704, 576), (720, 576), (352, 288), (960, 576), (928, 576),
+    # NTSC D1 / 4CIF / CIF / 960H (pixel ratio 1.467:1)
+    (704, 480), (720, 480), (352, 240), (960, 480), (928, 480),
 })
 
 
@@ -40,9 +50,10 @@ def resolve_display_aspect_ratio(width: int, height: int, mode: Optional[str] = 
         width: Decoded frame width in pixels.
         height: Decoded frame height in pixels.
         mode:
-            - "auto" (default): Automatically corrects anamorphic NVR/DVR D1/CIF/960H
-              resolutions (e.g. 704x576, 352x288, 704x480) to 16:9 widescreen while
-              leaving native square-pixel resolutions (1920x1080, 640x360, 640x480) untouched.
+            - "auto" (default): Automatically corrects anamorphic NVR/DVR resolutions
+              (720N 640x720, 1080N 960x1080, 4M-N 1280x1440, 5M-N, PAL/NTSC D1/CIF/960H,
+              and any exact half-width 8:9 stream) to 16:9 widescreen while leaving native
+              square-pixel resolutions (1920x1080, 1280x720, 640x360, 640x480) untouched.
             - "16:9", "4:3", "W:H", or numeric float: Forces that display aspect ratio.
             - "native", "1:1", "off", "none": Disables aspect ratio correction.
     Returns:
@@ -59,6 +70,13 @@ def resolve_display_aspect_ratio(width: int, height: int, mode: Optional[str] = 
 
     if mode_str in ("", "auto"):
         if (int(width), int(height)) in ANAMORPHIC_CCTV_RES:
+            return 16.0 / 9.0
+        native_ar = float(width) / float(height)
+        # Catch any scaled half-horizontal 16:9 NVR stream (8/9 = 0.8889, e.g. 720N/1080N/4M-N)
+        if abs(native_ar - (8.0 / 9.0)) < 0.035:
+            return 16.0 / 9.0
+        # Catch scaled PAL D1/CIF aspect (704/576 = 1.2222) and 5M-N (2/3 = 0.6667)
+        if abs(native_ar - (704.0 / 576.0)) < 0.02 or abs(native_ar - (2.0 / 3.0)) < 0.02:
             return 16.0 / 9.0
         return None
     if mode_str in ("native", "1:1", "off", "none", "false"):
@@ -186,6 +204,7 @@ class PreviewHub:
         self.jpeg_quality = int(jpeg_quality)
         self.default_aspect_ratio = display_aspect_ratio or "auto"
         self._camera_aspect_ratios: Dict[str, str] = {}
+        self._dar_logged: Dict[str, Tuple[int, int, str]] = {}
 
         self._viewers: Counter = Counter()
         self._last_capture: Dict[str, float] = {}
@@ -224,6 +243,15 @@ class PreviewHub:
     def set_camera_aspect_ratios(self, mapping: Dict[str, str]) -> None:
         with self._cond:
             self._camera_aspect_ratios = {str(k): str(v) for k, v in (mapping or {}).items() if v}
+
+    def set_default_aspect_ratio(self, mode: str) -> str:
+        val = str(mode or "auto").strip().lower()
+        if val not in ("auto", "16:9", "4:3", "native"):
+            val = "auto"
+        with self._cond:
+            self.default_aspect_ratio = val
+            self._dar_logged.clear()
+        return val
 
     # ── producer side (inference consumer thread) ───────────────────────────
     def wants_frame(self, cam_id: str, now: Optional[float] = None) -> bool:
@@ -303,7 +331,14 @@ class PreviewHub:
             for cam_id, (frame, packet) in pending.items():
                 try:
                     dar_mode = self._camera_aspect_ratios.get(cam_id, self.default_aspect_ratio)
+                    orig_h, orig_w = frame.shape[:2] if (frame is not None and hasattr(frame, "shape") and frame.ndim >= 2) else (0, 0)
                     dar_frame, dar_packet = apply_dar_correction(frame, packet, mode=dar_mode)
+                    new_h, new_w = dar_frame.shape[:2] if (dar_frame is not None and hasattr(dar_frame, "shape") and dar_frame.ndim >= 2) else (0, 0)
+                    sig = (orig_w, orig_h, str(dar_mode))
+                    if orig_w > 0 and self._dar_logged.get(cam_id) != sig:
+                        self._dar_logged[cam_id] = sig
+                        if (new_w, new_h) != (orig_w, orig_h):
+                            print(f"[PREVIEW DAR] {cam_id}: corrected {orig_w}x{orig_h} ({orig_w/orig_h:.2f}:1) -> {new_w}x{new_h} ({new_w/new_h:.2f}:1, mode={dar_mode})")
                     rendered = self.renderer(dar_frame, dar_packet)
                     h, w = rendered.shape[:2]
                     if w > self.max_width:

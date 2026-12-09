@@ -1254,6 +1254,9 @@
                                 Engine: <b id="video-engine-label" style="color: var(--text-main);">Axelera Metis AIPU</b> &bull; Resolution: <span id="video-res-label">Auto</span>
                             </div>
                             <div class="video-tools">
+                                <button class="btn-vid-action" id="btn-aspect-ratio" onclick="cycleAspectRatio()" title="Switch Display Aspect Ratio (Auto / 16:9 / 4:3 / Native)">
+                                    <span>📺</span> <span id="aspect-ratio-label">Aspect: Auto</span>
+                                </button>
                                 <button class="btn-vid-action" onclick="toggleAspectFit()">
                                     <span>📐</span> Fit/Fill
                                 </button>
@@ -2484,6 +2487,36 @@
             if (activeBtn) activeBtn.classList.add('active');
         }
 
+        let currentAspectRatio = 'auto';
+        const ASPECT_MODES = ['auto', '16:9', '4:3', 'native'];
+
+        function updateAspectButtonLabel(mode) {
+            currentAspectRatio = mode || 'auto';
+            const lbl = document.getElementById('aspect-ratio-label');
+            if (lbl) {
+                const pretty = currentAspectRatio === 'auto' ? 'Auto' : (currentAspectRatio === 'native' ? 'Native' : currentAspectRatio);
+                lbl.innerText = 'Aspect: ' + pretty;
+            }
+        }
+
+        function cycleAspectRatio() {
+            const idx = ASPECT_MODES.indexOf(currentAspectRatio);
+            const nextMode = ASPECT_MODES[(idx + 1) % ASPECT_MODES.length];
+            fetch('/api/preview/aspect_ratio', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ aspect_ratio: nextMode })
+            })
+            .then(r => r.json())
+            .then(res => {
+                if (res && res.success) {
+                    updateAspectButtonLabel(res.aspect_ratio);
+                    showToast('Display aspect ratio set to ' + res.aspect_ratio.toUpperCase());
+                }
+            })
+            .catch(() => {});
+        }
+
         function toggleAspectFit() {
             const stage = document.getElementById('video-stage');
             if (stage) stage.classList.toggle('cover-mode');
@@ -2524,6 +2557,18 @@
                     }
                     if (data.active_cameras !== undefined) {
                         document.getElementById('gauge-cams-sub').innerText = `${data.active_cameras} Active Camera(s)`;
+                    }
+                    if (data.preview_aspect_ratio) {
+                        updateAspectButtonLabel(data.preview_aspect_ratio);
+                    }
+                    const resLbl = document.getElementById('video-res-label');
+                    if (resLbl && Array.isArray(data.cameras)) {
+                        const targetCam = currentFeed === 'grid'
+                            ? data.cameras.find(c => c.frame_size && c.frame_size[0] > 0)
+                            : data.cameras.find(c => c.id === currentFeed && c.frame_size && c.frame_size[0] > 0);
+                        if (targetCam && targetCam.frame_size) {
+                            resLbl.innerText = `${targetCam.frame_size[0]}x${targetCam.frame_size[1]}`;
+                        }
                     }
 
                     // Hardware Telemetry

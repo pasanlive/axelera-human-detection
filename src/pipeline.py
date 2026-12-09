@@ -479,6 +479,8 @@ class MultiCameraPipeline:
             cid = c["id"]
             group = plan.group_for(cid) if plan else None
             state = self.runtime.camera_state.get(cid, "stopped" if not c.get("enabled", True) else "pending")
+            with self._state_lock:
+                latest_fs = self._latest.get(cid, {}).get("frame_size")
             out.append({
                 "id": cid,
                 "name": c.get("name", cid),
@@ -489,6 +491,7 @@ class MultiCameraPipeline:
                 "stream": plan.camera_streams.get(cid) if plan else None,
                 "network": group.network if group else None,
                 "features": sorted(self._camera_features(cid)),
+                "frame_size": list(latest_fs) if latest_fs else None,
             })
         return out
 
