@@ -98,6 +98,43 @@ def fit_frame_to_canvas(frame: np.ndarray, width: int, height: int) -> np.ndarra
     return canvas
 
 
+def draw_dashboard_url_overlay(canvas: np.ndarray, dashboard_url: str) -> np.ndarray:
+    """Draws a crisp semi-transparent Web Dashboard URL badge in the bottom-right of an HDMI frame."""
+    if not dashboard_url or canvas is None or canvas.ndim < 2:
+        return canvas
+    h, w = canvas.shape[:2]
+    if w < 160 or h < 80:
+        return canvas
+
+    out = canvas.copy()
+    label = f"Web Dashboard: {dashboard_url}"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = max(0.55, min(0.85, w / 2200.0))
+    thickness = 2 if scale >= 0.7 else 1
+    (tw, th), baseline = cv2.getTextSize(label, font, scale, thickness)
+
+    pad_x = 16
+    pad_y = 10
+    margin = 16
+    box_w = tw + pad_x * 2
+    box_h = th + baseline + pad_y * 2
+
+    x2 = max(box_w + 4, w - margin)
+    y2 = max(box_h + 4, h - margin)
+    x1 = max(0, x2 - box_w)
+    y1 = max(0, y2 - box_h)
+
+    roi = out[y1:y2, x1:x2]
+    if roi.size > 0:
+        bg = np.full_like(roi, (18, 22, 30))
+        cv2.addWeighted(bg, 0.78, roi, 0.22, 0.0, roi)
+        cv2.rectangle(out, (x1, y1), (x2 - 1, y2 - 1), (254, 210, 0), 1, cv2.LINE_AA)
+        text_x = x1 + pad_x
+        text_y = y1 + pad_y + th
+        cv2.putText(out, label, (text_x, text_y), font, scale, (245, 250, 255), thickness, cv2.LINE_AA)
+    return out
+
+
 def resolve_hdmi_backends(configured: str = "auto") -> List[str]:
     """Determines ordered HDMI backend candidates based on config and runtime environment."""
     mode = str(configured or "auto").strip().lower()
@@ -315,6 +352,8 @@ class HdmiDisplayOutput:
         self.window_name = str(cfg.get("window_name", "Upside AI Box — Live Monitor"))
         self.connector_id = cfg.get("connector_id")
         self.driver_name = cfg.get("driver_name")
+        self.show_dashboard_url = bool(cfg.get("show_dashboard_url", True))
+        self.dashboard_url: Optional[str] = cfg.get("dashboard_url") or None
         self.retry_interval_s = max(1.0, float(cfg.get("retry_interval_s", 10.0)))
         self._sink_factory = sink_factory
 
@@ -399,6 +438,11 @@ class HdmiDisplayOutput:
                 self._acquire_view(new_view)
         return new_view
 
+    def set_dashboard_url(self, url: Optional[str]) -> None:
+        """Sets the Web Dashboard URL displayed on the HDMI overlay."""
+        with self._lock:
+            self.dashboard_url = str(url).strip() if url else None
+
     def status(self) -> Dict[str, Any]:
         with self._lock:
             return {
@@ -409,6 +453,8 @@ class HdmiDisplayOutput:
                 "resolution": list(self.resolution),
                 "fps": self.fps,
                 "view": self.view,
+                "show_dashboard_url": self.show_dashboard_url,
+                "dashboard_url": self.dashboard_url,
                 "frames_displayed": self.frames_displayed,
                 "last_error": self.last_error,
             }
@@ -449,16 +495,33 @@ class HdmiDisplayOutput:
         w, h = self.resolution
         canvas = np.zeros((h, w, 3), dtype=np.uint8)
         canvas[:] = (16, 18, 24)
+        title = "Upside AI Box — Waiting for camera streams..."
+        (tw, _), _ = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2)
         cv2.putText(
             canvas,
-            "Upside AI Box — Waiting for camera streams...",
-            (max(24, w // 2 - 340), h // 2),
+            title,
+            (max(24, (w - tw) // 2), h // 2 - 16),
             cv2.FONT_HERSHEY_SIMPLEX,
             1.0,
             (0, 210, 255),
             2,
             cv2.LINE_AA,
         )
+        url = self.dashboard_url
+        if self.show_dashboard_url and url:
+            sub = f"Web Dashboard: {url}"
+            (sw, _), _ = cv2.getTextSize(sub, cv2.FONT_HERSHEY_SIMPLEX, 0.85, 2)
+            cv2.putText(
+                canvas,
+                sub,
+                (max(24, (w - sw) // 2), h // 2 + 42),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.85,
+                (235, 242, 250),
+                2,
+                cv2.LINE_AA,
+            )
+            canvas = draw_dashboard_url_overlay(canvas, url)
         return canvas
 
     def _loop(self) -> None:
@@ -507,6 +570,8 @@ class HdmiDisplayOutput:
                     seq, raw_frame = item
                     last_seq = seq
                     canvas = fit_frame_to_canvas(raw_frame, w, h)
+                    if self.show_dashboard_url and self.dashboard_url:
+                        canvas = draw_dashboard_url_overlay(canvas, self.dashboard_url)
                     ok, err = sink.push(canvas)
                     if not ok:
                         print(f"[HDMI] Output interrupted ({err}); re-initializing in {self.retry_interval_s:.0f}s...")

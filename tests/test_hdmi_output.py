@@ -215,6 +215,32 @@ class TestHdmiOutput(unittest.TestCase):
         finally:
             pipe.stop()
 
+    def test_hdmi_dashboard_url_overlay(self):
+        """Verifies Web Dashboard URL badge renders cleanly on HDMI frames without mutating source buffer."""
+        from src.render.hdmi_output import draw_dashboard_url_overlay
+
+        base = np.zeros((720, 1280, 3), dtype=np.uint8)
+        out = draw_dashboard_url_overlay(base, "http://192.168.1.93:8000")
+        self.assertEqual(out.shape, base.shape)
+        # Source array was not mutated
+        self.assertEqual(int(base.sum()), 0)
+        # Bottom-right badge region contains rendered overlay pixels
+        self.assertGreater(int(out[660:715, 800:1275].sum()), 0)
+
+        # HdmiDisplayOutput.set_dashboard_url updates status and splash frame
+        hub = PreviewHub(lambda f, p: f)
+        try:
+            hdmi = HdmiDisplayOutput(hub, config={"enabled": False, "resolution": [1280, 720]})
+            hdmi.set_dashboard_url("http://192.168.1.93:8000")
+            st = hdmi.status()
+            self.assertTrue(st["show_dashboard_url"])
+            self.assertEqual(st["dashboard_url"], "http://192.168.1.93:8000")
+            splash = hdmi._make_splash_frame()
+            self.assertEqual(splash.shape, (720, 1280, 3))
+            self.assertGreater(int(splash[660:715, 800:1275].sum()), 0)
+        finally:
+            hub.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

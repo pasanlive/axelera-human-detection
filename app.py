@@ -256,6 +256,9 @@ def main():
             config_path=active_config,
         )
         web_server.start_background()
+        if hasattr(pipeline, "hdmi"):
+            proto = "https" if web_server.use_https else "http"
+            pipeline.hdmi.set_dashboard_url(f"{proto}://{web_server.local_ip}:{web_server.port}")
 
     start_state: dict = {"done": False, "error": None, "t0": time.time()}
 
