@@ -515,6 +515,107 @@ class TestRtspNvrStability(unittest.TestCase):
         self.assertAlmostEqual(float(out_pkt["poses"][0]["keypoints"][0, 0]), 150.0 * sx, places=1)
         self.assertEqual(out_pkt["zones"][0]["points"][0][0], int(round(352 * sx)))
 
+    def test_voyager_rtsp_patch_uses_videorate_max_rate_and_unquotes_password(self):
+        """Verifies RTSP input patch uses videorate max-rate (no rigid capsfilter) and unquotes %23 passwords."""
+        import sys
+        import types
+        import src.voyager.stream_runtime as sr
+
+        fake_axelera = types.ModuleType("axelera")
+        fake_app = types.ModuleType("axelera.app")
+        fake_pipe = types.ModuleType("axelera.app.pipe")
+        fake_io = types.ModuleType("axelera.app.pipe.io")
+        fake_config = types.ModuleType("axelera.app.config")
+        fake_gst_helper = types.ModuleType("axelera.app.pipe.gst_helper")
+        fake_gst_builder = types.ModuleType("axelera.app.gst_builder")
+
+        class FakeSourceType:
+            USB = "usb"
+            RTSP = "rtsp"
+            HLS = "hls"
+            FAKE_VIDEO = "fake"
+            IMAGE_FILES = "img"
+            DATA_SOURCE = "data"
+            VIDEO_FILE = "video"
+
+        class FakeSinglePipeInput:
+            _global_fps_limit = 15
+
+        fake_config.SourceType = FakeSourceType
+        fake_io.SinglePipeInput = FakeSinglePipeInput
+        fake_io._parse_livestream_location = lambda loc: (
+            "pasan",
+            "Test123%23",
+            "rtsp://192.168.1.184:554/cam/realmonitor?channel=1&subtype=1",
+        )
+        fake_io.build_decodebin = lambda gst, allow_hw, stream_idx: "decode_link_0"
+        fake_gst_helper._create_element = lambda el: el
+        fake_gst_helper._on_pad_added = lambda *a, **kw: None
+        fake_gst_builder._OldBuilder = type("_OldBuilder", (), {})
+
+        fake_modules = {
+            "axelera": fake_axelera,
+            "axelera.app": fake_app,
+            "axelera.app.pipe": fake_pipe,
+            "axelera.app.pipe.io": fake_io,
+            "axelera.app.config": fake_config,
+            "axelera.app.pipe.gst_helper": fake_gst_helper,
+            "axelera.app.gst_builder": fake_gst_builder,
+        }
+
+        recorded = []
+
+        class FakeGst:
+            def rtspsrc(self, props):
+                recorded.append(("rtspsrc", dict(props)))
+
+            def capsfilter(self, **kwargs):
+                recorded.append(("capsfilter", dict(kwargs)))
+
+            def videorate(self, **kwargs):
+                recorded.append(("videorate", dict(kwargs)))
+
+            def axinplace(self, **kwargs):
+                recorded.append(("axinplace", dict(kwargs)))
+
+        prev_patched = sr._VOYAGER_INPUT_PATCHED
+        sr._VOYAGER_INPUT_PATCHED = False
+        try:
+            with patch.dict(sys.modules, fake_modules):
+                sr._patch_voyager_stream_input()
+                inp = FakeSinglePipeInput()
+                inp._src = SimpleNamespace(
+                    type=FakeSourceType.RTSP,
+                    location="rtsp://pasan:Test123%23@192.168.1.184:554/cam/realmonitor?channel=1&subtype=1",
+                )
+                inp._rtsp_latency = 500
+                inp._allow_hardware_codec = True
+                inp._requested_fps = 15
+
+                fake_io.SinglePipeInput.build_input_gst(inp, FakeGst(), "0")
+        finally:
+            sr._VOYAGER_INPUT_PATCHED = prev_patched
+
+        # 1. rtspsrc received decoded '#' password (not literal '%23')
+        rtsp_calls = [p for name, p in recorded if name == "rtspsrc"]
+        self.assertEqual(len(rtsp_calls), 1)
+        self.assertEqual(rtsp_calls[0]["user-id"], "pasan")
+        self.assertEqual(rtsp_calls[0]["user-pw"], "Test123#")
+
+        # 2. videorate uses drop-only=True, skip-to-first=True, max-rate=15
+        vr_calls = [p for name, p in recorded if name == "videorate"]
+        self.assertEqual(len(vr_calls), 1)
+        self.assertEqual(vr_calls[0]["drop-only"], True)
+        self.assertEqual(vr_calls[0]["skip-to-first"], True)
+        self.assertEqual(vr_calls[0]["max-rate"], 15)
+
+        # 3. No rigid fixed-framerate video/x-raw capsfilter emitted after videorate
+        raw_fps_filters = [
+            p for name, p in recorded
+            if name == "capsfilter" and "video/x-raw" in str(p.get("caps", ""))
+        ]
+        self.assertEqual(raw_fps_filters, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,7 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import unquote as _url_unquote
 
 import numpy as np
 
@@ -230,10 +231,12 @@ def _patch_voyager_stream_input() -> None:
        duplicate: True, which duplicates buffers on network jitter, causing:
            "inplace_addstreamid: meta_key already exists" (SIGABRT).
        Fix:
-       - Insert `gst.videorate(drop-only=True, skip-to-first=True)` with capsfilter
-         `framerate={target_fps}/1` BEFORE `libinplace_addstreamid.so`.
-         Because `drop-only: True` is set, frames are NEVER duplicated on jitter (no meta_key crash),
-         and incoming burst frames are dropped so the AIPU receives strictly <= target_fps.
+       - Insert `gst.videorate(drop-only=True, skip-to-first=True, max-rate=target_fps)`
+         BEFORE `libinplace_addstreamid.so` (without a rigid fixed-framerate capsfilter).
+         Because `drop-only: True` and `max-rate` are set, frames are NEVER duplicated on
+         jitter (no meta_key crash), incoming burst frames above `target_fps` are dropped,
+         and cameras running below `target_fps` (e.g. 10 FPS Dahua sub-streams) negotiate
+         cleanly without `not-negotiated (-4)` errors.
        - Patch `gst_builder.Builder.queue` to set `max-size-buffers: 2, leaky: 2` (GST_QUEUE_LEAK_DOWNSTREAM),
          ensuring queues before the Metis AIPU never buffer more than 2 frames.
        - Patch `gst_builder.Builder.appsink` to set `max-buffers: 1, drop: True` to prevent
@@ -639,6 +642,8 @@ def _patch_voyager_stream_input() -> None:
 
     def patched_build_gst_rtsp(gst: Any, location: str, stream_idx: str, latency: int = 500):
         username, password, loc = io._parse_livestream_location(location)
+        username = _url_unquote(str(username)) if username else ""
+        password = _url_unquote(str(password)) if password else ""
         rtsp_props = {
             'location': f"{loc}",
             'user-id': f"{username}",
@@ -716,18 +721,22 @@ def _patch_voyager_stream_input() -> None:
         if requires_decodebin:
             decodebin_link = io.build_decodebin(gst, self._allow_hardware_codec, stream_idx)
 
-        # Enforce target camera FPS and drop burst frames from RTSP / network jitter.
+        # Cap maximum camera FPS and drop burst frames from RTSP / network jitter.
         # Prevents high-framerate streams (e.g. VLC / RTSP test sources with 1000000/1 fps
         # or network burst buffers) from overwhelming the Metis AIPU command queues (-1402).
-        # drop-only=True guarantees frames are dropped when arrival rate > target_fps,
-        # and NEVER duplicated on jitter (avoiding inplace_addstreamid meta_key collisions).
+        # Using max-rate with drop-only=True (without a rigid fixed-framerate capsfilter)
+        # guarantees:
+        #   1. Frames are dropped when arrival rate > target_fps, NEVER duplicated on jitter
+        #      (avoiding inplace_addstreamid meta_key collisions).
+        #   2. Lower-FPS cameras (e.g. 10 FPS Dahua/Hikvision sub-streams < 15 FPS target)
+        #      pass through untouched instead of failing caps negotiation (-4 not-negotiated)
+        #      under hardware decode (mppvideodec).
         if target_fps > 0 and self._src.type == ax_config.SourceType.RTSP:
-            rate_props = {"drop-only": True, "skip-to-first": True}
+            rate_props = {"drop-only": True, "skip-to-first": True, "max-rate": target_fps}
             if decodebin_link:
                 gst.videorate(name=decodebin_link, **rate_props)
             else:
                 gst.videorate(**rate_props)
-            gst.capsfilter(caps=f'video/x-raw,framerate={target_fps}/1')
             decodebin_link = ''
 
         gst.axinplace(
