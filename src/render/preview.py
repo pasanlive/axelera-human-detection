@@ -436,7 +436,16 @@ class PreviewHub:
                             if raw_grid_size is None or raw_grid_size == self.grid_size:
                                 self._publish(GRID, self._encode(raw_grid))
                             else:
-                                http_grid = cv2.resize(raw_grid, self.grid_size, interpolation=cv2.INTER_AREA)
+                                # Preserve raw_grid's aspect ratio (e.g. 3x2 grid 1920x720 -> 1280x480,
+                                # NOT stretched to 1280x720) so alternating ticks with compose_grid()
+                                # keep identical web dashboard MJPEG dimensions without size jitter.
+                                rh, rw = raw_grid.shape[:2]
+                                if rw > 0 and rh > 0:
+                                    tw = int(self.grid_size[0])
+                                    th = max(2, int(round(rh * (tw / float(rw)))))
+                                    http_grid = cv2.resize(raw_grid, (tw, th), interpolation=cv2.INTER_AREA)
+                                else:
+                                    http_grid = cv2.resize(raw_grid, self.grid_size, interpolation=cv2.INTER_AREA)
                                 self._publish(GRID, self._encode(http_grid))
                     elif want_http_grid:
                         last_grid_http = now

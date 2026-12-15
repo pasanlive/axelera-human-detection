@@ -358,10 +358,19 @@ class HdmiDisplayOutput:
         self._sink_factory = sink_factory
 
         res = cfg.get("resolution")
+        detected = detect_hdmi_resolution(default=(0, 0))
         if isinstance(res, (list, tuple)) and len(res) == 2 and int(res[0]) > 0 and int(res[1]) > 0:
-            self.resolution: Tuple[int, int] = (int(res[0]), int(res[1]))
+            req_w, req_h = int(res[0]) & ~1, int(res[1]) & ~1
+            # Clamp to connected HDMI EDID native mode if smaller (Rockchip VOP2 Cluster0-win0
+            # rejects hardware downscaling e.g. 1920x1080 -> 1366x768 with atomic_check error).
+            if detected[0] > 0 and detected[1] > 0 and (req_w > detected[0] or req_h > detected[1]):
+                self.resolution: Tuple[int, int] = (detected[0] & ~1, detected[1] & ~1)
+            else:
+                self.resolution = (req_w, req_h)
+        elif detected[0] > 0 and detected[1] > 0:
+            self.resolution = (detected[0] & ~1, detected[1] & ~1)
         else:
-            self.resolution = detect_hdmi_resolution(default=(1920, 1080))
+            self.resolution = (1920, 1080)
 
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()

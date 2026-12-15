@@ -134,7 +134,7 @@ preview:
 hdmi:
   enabled: false # Set true (or pass --hdmi) for direct fullscreen HDMI output alongside Web Dashboard
   backend: auto # auto (kmssink in headless/console, fullscreen window on desktop) | kms | window
-  resolution: [1920, 1080] # Output resolution [width, height] or null to auto-detect from HDMI EDID
+  resolution: null # null = auto-detect native HDMI EDID mode (prevents VOP2 scaling errors on 1366x768/720p displays)
   fps: 12 # HDMI refresh rate (zero-JPEG raw frames from PreviewHub, no extra AIPU load)
   view: grid # 'grid' for multi-camera grid or a specific camera ID (e.g. 'cam_01')
   fullscreen: true
