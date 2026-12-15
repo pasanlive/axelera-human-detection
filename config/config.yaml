@@ -55,14 +55,14 @@ models:
     enabled: true
   face_recognizer:
     enabled: false
-    match_threshold: 0.52
+    match_threshold: 0.48
     ambiguity_margin: 0.03
     keypoint_guided: true
-    min_face_size: 64
-    min_blur_score: 50.0
+    min_face_size: 32
+    min_blur_score: 15.0
     ema_alpha: 0.3
-    match_high_thresh: 0.55
-    match_low_thresh: 0.45
+    match_high_thresh: 0.50
+    match_low_thresh: 0.42
     align_5point: true
   license_plate_recognizer:
     enabled: false
@@ -99,7 +99,7 @@ voyager:
     person_nms_iou: 0.45
     face_conf: 0.65 # Increased from 0.5 to suppress false positive background face detections
     max_faces_per_frame: 6
-    min_face_px: 56 # Minimum bounding box size (px) to reject tiny/blurry false positives
+    min_face_px: 32 # Minimum bounding box size (px) — 32px supports 480p/720p NVR sub-streams while rejecting tiny noise
     require_person_body: true # Reject floating face detections unless bounded by a detected person
     plate_conf: 0.4
     max_plates_per_frame: 4

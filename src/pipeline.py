@@ -127,8 +127,8 @@ class MultiCameraPipeline:
 
         # ── Face Recognizer Settings ─────────────────────────────────────────
         face_cfg = models_cfg.get("face_recognizer", {}) or {}
-        self.face_rec_min_size = int(face_cfg.get("min_face_size", 48 if simulate else 64))
-        self.face_rec_min_blur = float(face_cfg.get("min_blur_score", 0.0 if simulate else 50.0))
+        self.face_rec_min_size = int(face_cfg.get("min_face_size", self.min_face_px))
+        self.face_rec_min_blur = float(face_cfg.get("min_blur_score", 0.0 if simulate else 15.0))
         self.face_rec_ema_alpha = float(face_cfg.get("ema_alpha", 0.3))
         self.face_rec_match_high = float(face_cfg.get("match_high_thresh", 0.55))
         self.face_rec_match_low = float(face_cfg.get("match_low_thresh", 0.45))
@@ -314,12 +314,16 @@ class MultiCameraPipeline:
         """Dynamically tunes face detector and recognition matching precision."""
         if match_threshold is not None:
             self.match_threshold = max(0.20, min(0.95, float(match_threshold)))
+            if hasattr(self, "identity") and self.identity is not None:
+                self.identity.match_high_thresh = self.match_threshold
+                self.identity.match_low_thresh = max(0.20, self.match_threshold - 0.08)
         if ambiguity_margin is not None:
             self.ambiguity_margin = max(0.0, min(0.30, float(ambiguity_margin)))
         if face_conf is not None:
             self.face_conf = max(0.10, min(0.99, float(face_conf)))
         if min_face_px is not None:
-            self.min_face_px = max(24, min(300, int(min_face_px)))
+            self.min_face_px = max(20, min(300, int(min_face_px)))
+            self.face_rec_min_size = self.min_face_px
         if require_person_body is not None:
             self.require_person_body = bool(require_person_body)
         if keypoint_guided is not None:
@@ -610,7 +614,7 @@ class MultiCameraPipeline:
             return None
 
         if fa.faces and face_det_on:
-            min_face_px = max(self.min_face_px, self.face_rec_min_size)
+            min_face_px = int(self.min_face_px)
             face_conf_thresh = self.face_conf
 
             # Filter faces to eliminate false positives:
@@ -647,11 +651,15 @@ class MultiCameraPipeline:
                 valid_faces.append(f)
             fa.faces = valid_faces
 
+            def _face_px_dims(b: List[float]) -> Tuple[float, float]:
+                if max(b) <= 1.05 and fw_ar > 0 and fh_ar > 0:
+                    return (b[2] - b[0]) * fw_ar, (b[3] - b[1]) * fh_ar
+                return (b[2] - b[0]), (b[3] - b[1])
+
             if face_rec_on:
                 from src.analytics.face_align import align_face_5point, check_face_quality
                 for f in fa.faces:
-                    w_f = f["bbox"][2] - f["bbox"][0]
-                    h_f = f["bbox"][3] - f["bbox"][1]
+                    w_f, h_f = _face_px_dims(f["bbox"])
                     if f.get("embedding") is None and w_f >= min_face_px and h_f >= min_face_px:
                         fr = _get_frame()
                         if fr is not None:
@@ -665,7 +673,7 @@ class MultiCameraPipeline:
                                 crop = fr[y1:y2, x1:x2]
                                 passes_quality, _, _ = check_face_quality(
                                     crop,
-                                    min_face_size=self.face_rec_min_size,
+                                    min_face_size=min(self.face_rec_min_size, min_face_px),
                                     min_blur_score=self.face_rec_min_blur,
                                 )
                                 if not passes_quality:
@@ -686,8 +694,8 @@ class MultiCameraPipeline:
                                     pass
 
             with_emb = [f for f in fa.faces if f.get("embedding") is not None
-                        and (f["bbox"][2] - f["bbox"][0]) >= min_face_px
-                        and (f["bbox"][3] - f["bbox"][1]) >= min_face_px] if face_rec_on else []
+                        and _face_px_dims(f["bbox"])[0] >= min_face_px
+                        and _face_px_dims(f["bbox"])[1] >= min_face_px] if face_rec_on else []
             matches = self.face_db.match_batch(
                 np.stack([f["embedding"] for f in with_emb]),
                 threshold=self.match_threshold,
@@ -697,8 +705,7 @@ class MultiCameraPipeline:
             cam_name = self._cam_name(cam_id)
 
             for f in fa.faces:
-                w_f = f["bbox"][2] - f["bbox"][0]
-                h_f = f["bbox"][3] - f["bbox"][1]
+                w_f, h_f = _face_px_dims(f["bbox"])
                 is_large_enough = (w_f >= min_face_px and h_f >= min_face_px)
 
                 name, sim = match_map.get(id(f), ("Unknown", 0.0))
