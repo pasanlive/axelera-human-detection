@@ -602,19 +602,40 @@ class TestRtspNvrStability(unittest.TestCase):
         self.assertEqual(rtsp_calls[0]["user-id"], "pasan")
         self.assertEqual(rtsp_calls[0]["user-pw"], "Test123#")
 
-        # 2. videorate uses drop-only=True, skip-to-first=True, max-rate=15
+        # 2. No videorate or rigid video/x-raw capsfilter emitted (prevents GStreamer 1.20
+        #    videorate SIGABRT on VFR H.265 and not-negotiated on 10 FPS streams)
         vr_calls = [p for name, p in recorded if name == "videorate"]
-        self.assertEqual(len(vr_calls), 1)
-        self.assertEqual(vr_calls[0]["drop-only"], True)
-        self.assertEqual(vr_calls[0]["skip-to-first"], True)
-        self.assertEqual(vr_calls[0]["max-rate"], 15)
-
-        # 3. No rigid fixed-framerate video/x-raw capsfilter emitted after videorate
+        self.assertEqual(vr_calls, [])
         raw_fps_filters = [
             p for name, p in recorded
             if name == "capsfilter" and "video/x-raw" in str(p.get("caps", ""))
         ]
         self.assertEqual(raw_fps_filters, [])
+
+        # 3. decodebin links directly to axinplace and _RTSP_FPS_CAP is configured
+        ax_calls = [p for name, p in recorded if name == "axinplace"]
+        self.assertEqual(len(ax_calls), 1)
+        self.assertEqual(ax_calls[0]["name"], "decode_link_0")
+        self.assertEqual(sr._RTSP_FPS_CAP, 15)
+
+        # 4. Verify _make_fps_cap_probe behavior on 10 FPS (pass all) and 30 FPS (drop ~half)
+        now = [100.0]
+        probe_10fps = sr._make_fps_cap_probe(15, ok_val="OK", drop_val="DROP", clock_fn=lambda: now[0])
+        results_10 = []
+        for i in range(10):
+            now[0] = 100.0 + i * 0.100  # 10 FPS
+            results_10.append(probe_10fps(None, None))
+        self.assertEqual(results_10.count("OK"), 10)
+        self.assertEqual(results_10.count("DROP"), 0)
+
+        probe_30fps = sr._make_fps_cap_probe(15, ok_val="OK", drop_val="DROP", clock_fn=lambda: now[0])
+        results_30 = []
+        for i in range(30):
+            now[0] = 200.0 + i * (1.0 / 30.0)  # 30 FPS
+            results_30.append(probe_30fps(None, None))
+        self.assertEqual(results_30[0], "OK")  # first frame always passes for preroll
+        self.assertEqual(results_30.count("OK"), 15)
+        self.assertEqual(results_30.count("DROP"), 15)
 
 
 if __name__ == "__main__":

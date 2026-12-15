@@ -218,6 +218,31 @@ def get_camera_transport(url: str) -> str:
     return _CAMERA_TRANSPORTS.get(clean, "auto")
 
 
+_RTSP_FPS_CAP: int = 0
+
+
+def _make_fps_cap_probe(fps_cap: int, ok_val: Any, drop_val: Any, clock_fn: Any = time.monotonic):
+    """Returns a GStreamer BUFFER pad probe callback that drops excess frames > fps_cap.
+
+    Replaces GStreamer's `videorate` element for live RTSP streams, avoiding both:
+      - `not-negotiated (-4)` when camera FPS < budget_fps with fixed capsfilter, and
+      - `gstvideorate.c:714: assertion failed: (GST_BUFFER_DURATION_IS_VALID (outbuf))`
+        SIGABRT in GStreamer 1.20.7 on variable-framerate (0/1) H.265 mppvideodec streams.
+    The first buffer always passes immediately so GStreamer preroll never stalls.
+    """
+    min_interval = 0.92 / float(max(1, fps_cap))
+    last_ts = [0.0]
+
+    def _probe(pad: Any, info: Any) -> Any:
+        now = clock_fn()
+        if last_ts[0] > 0.0 and (now - last_ts[0]) < min_interval:
+            return drop_val
+        last_ts[0] = now
+        return ok_val
+
+    return _probe
+
+
 def _patch_voyager_stream_input() -> None:
     """Monkey-patch Axelera Voyager SDK's SinglePipeInput, gst_builder, and _build_gst_rtsp.
 
@@ -231,12 +256,12 @@ def _patch_voyager_stream_input() -> None:
        duplicate: True, which duplicates buffers on network jitter, causing:
            "inplace_addstreamid: meta_key already exists" (SIGABRT).
        Fix:
-       - Insert `gst.videorate(drop-only=True, skip-to-first=True, max-rate=target_fps)`
-         BEFORE `libinplace_addstreamid.so` (without a rigid fixed-framerate capsfilter).
-         Because `drop-only: True` and `max-rate` are set, frames are NEVER duplicated on
-         jitter (no meta_key crash), incoming burst frames above `target_fps` are dropped,
-         and cameras running below `target_fps` (e.g. 10 FPS Dahua sub-streams) negotiate
-         cleanly without `not-negotiated (-4)` errors.
+       - Do NOT insert `gst.videorate` on live RTSP streams (GStreamer 1.20.7 `videorate`
+         aborts with `GST_BUFFER_DURATION_IS_VALID (outbuf)` on variable-framerate H.265
+         `mppvideodec` streams and fails caps negotiation on low-FPS sub-streams).
+       - Instead, attach a lightweight `Gst.PadProbeType.BUFFER` FPS cap probe on each
+         `decodebin` src pad when it links to `axinplace`. Excess frames above `target_fps`
+         are dropped cleanly with zero caps changes, zero buffer duplication, and zero sleeps.
        - Patch `gst_builder.Builder.queue` to set `max-size-buffers: 2, leaky: 2` (GST_QUEUE_LEAK_DOWNSTREAM),
          ensuring queues before the Metis AIPU never buffer more than 2 frames.
        - Patch `gst_builder.Builder.appsink` to set `max-buffers: 1, drop: True` to prevent
@@ -635,7 +660,22 @@ def _patch_voyager_stream_input() -> None:
                 except Exception as e:
                     print(f"[GST PAD LINK] Failed to divert {elem_name}.{pad_name} to fakesink: {e}")
             ret = _orig_on_pad_added(element, newPad, sinkPad, prop, key)
-            print(f"[GST PAD LINK] {elem_name}.{pad_name} -> {sink_name} (linked={sinkPad.is_linked() if sinkPad else False})")
+            linked = sinkPad.is_linked() if sinkPad else False
+            print(f"[GST PAD LINK] {elem_name}.{pad_name} -> {sink_name} (linked={linked})")
+            if linked and elem_name.startswith("decodebin") and _RTSP_FPS_CAP > 0:
+                try:
+                    import gi
+                    gi.require_version("Gst", "1.0")
+                    from gi.repository import Gst
+                    probe_cb = _make_fps_cap_probe(
+                        _RTSP_FPS_CAP,
+                        ok_val=Gst.PadProbeReturn.OK,
+                        drop_val=Gst.PadProbeReturn.DROP,
+                    )
+                    newPad.add_probe(Gst.PadProbeType.BUFFER, probe_cb)
+                    print(f"[GST FPS CAP] {elem_name}.{pad_name} capped at <= {_RTSP_FPS_CAP} fps (buffer pad probe)")
+                except Exception as e:
+                    print(f"[GST FPS CAP] Failed to attach FPS probe on {elem_name}.{pad_name}: {e}")
             return ret
 
         gst_helper._on_pad_added = patched_on_pad_added
@@ -721,23 +761,13 @@ def _patch_voyager_stream_input() -> None:
         if requires_decodebin:
             decodebin_link = io.build_decodebin(gst, self._allow_hardware_codec, stream_idx)
 
-        # Cap maximum camera FPS and drop burst frames from RTSP / network jitter.
-        # Prevents high-framerate streams (e.g. VLC / RTSP test sources with 1000000/1 fps
-        # or network burst buffers) from overwhelming the Metis AIPU command queues (-1402).
-        # Using max-rate with drop-only=True (without a rigid fixed-framerate capsfilter)
-        # guarantees:
-        #   1. Frames are dropped when arrival rate > target_fps, NEVER duplicated on jitter
-        #      (avoiding inplace_addstreamid meta_key collisions).
-        #   2. Lower-FPS cameras (e.g. 10 FPS Dahua/Hikvision sub-streams < 15 FPS target)
-        #      pass through untouched instead of failing caps negotiation (-4 not-negotiated)
-        #      under hardware decode (mppvideodec).
-        if target_fps > 0 and self._src.type == ax_config.SourceType.RTSP:
-            rate_props = {"drop-only": True, "skip-to-first": True, "max-rate": target_fps}
-            if decodebin_link:
-                gst.videorate(name=decodebin_link, **rate_props)
-            else:
-                gst.videorate(**rate_props)
-            decodebin_link = ''
+        # Cap maximum camera FPS on RTSP streams using a GStreamer BUFFER pad probe attached
+        # in patched_on_pad_added when decodebin links to axinplace (instead of gst.videorate).
+        # Avoids GStreamer 1.20.7 videorate SIGABRT on VFR (0/1) H.265 mppvideodec buffers
+        # and avoids capsfilter not-negotiated (-4) on lower-FPS (e.g. 10 FPS) NVR streams.
+        if self._src.type == ax_config.SourceType.RTSP:
+            global _RTSP_FPS_CAP
+            _RTSP_FPS_CAP = max(0, int(target_fps))
 
         gst.axinplace(
             name=decodebin_link,
