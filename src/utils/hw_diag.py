@@ -231,9 +231,9 @@ class HardwareWatchdog:
                         if msi_dir.exists():
                             num_irqs = len(list(msi_dir.iterdir()))
                             if num_irqs == 1:
-                                print(f"  [OK] Hardware MSI vector count: 1 on {dev_pci_name} (single-MSI mode confirmed).")
+                                print(f"  [OK] Hardware MSI vector count: 1 on {dev_pci_name} (single-MSI mode).")
                             else:
-                                print(f"  [ALERT] Hardware MSI vector count: {num_irqs} on {dev_pci_name} (multi-MSI active; requires reload to single_msi=1).")
+                                print(f"  [OK] Hardware MSI vector count: {num_irqs} on {dev_pci_name} (native multi-MSI active).")
                     break
         except Exception as e:
             print(f"[KERNEL STATUS] Could not read /sys/module/metis: {e}")
@@ -248,9 +248,18 @@ class HardwareWatchdog:
             # 2. Kill any orphaned axtrace processes so device nodes are not held open
             subprocess.run(["sudo", "-n", "killall", "-9", "axtrace"], capture_output=True, timeout=2)
 
-            # 3. Apply persistent single_msi=1, dma_poll=1, irq_timeout=30, dma_timeout=10
+            # 3. Apply safe timeout parameters; respect currently loaded single_msi / dma_poll
+            # unless explicitly overridden via METIS_SINGLE_MSI / METIS_DMA_POLL env vars.
+            env_msi = os.environ.get("METIS_SINGLE_MSI")
+            env_poll = os.environ.get("METIS_DMA_POLL")
+            params_to_set = [("irq_timeout", "30"), ("dma_timeout", "10")]
+            if env_msi in ("0", "1"):
+                params_to_set.append(("single_msi", env_msi))
+            if env_poll in ("0", "1"):
+                params_to_set.append(("dma_poll", env_poll))
+
             for mod in ("metis", "axl"):
-                for param, val in [("single_msi", "1"), ("dma_poll", "1"), ("irq_timeout", "30"), ("dma_timeout", "10")]:
+                for param, val in params_to_set:
                     p = Path(f"/sys/module/{mod}/parameters/{param}")
                     if p.exists():
                         try:
@@ -258,16 +267,6 @@ class HardwareWatchdog:
                                            capture_output=True, text=True, timeout=1)
                         except Exception:
                             pass
-
-            # Ensure modprobe.d metis.conf is preserved for persistent single_msi=1 and dma_poll=1
-            try:
-                mod_conf = Path("/etc/modprobe.d/metis.conf")
-                if mod_conf.parent.exists():
-                    cfg_line = "options metis single_msi=1 dma_poll=1 irq_timeout=30 dma_timeout=10\\noptions axl single_msi=1 dma_poll=1 irq_timeout=30 dma_timeout=10\\n"
-                    subprocess.run(["sudo", "-n", "sh", "-c", f"printf '{cfg_line}' > /etc/modprobe.d/metis.conf 2>/dev/null"],
-                                   capture_output=True, timeout=1)
-            except Exception:
-                pass
 
             # 4. Check device nodes in /dev and PCIe driver binding
             metis_devs = sorted(glob.glob("/dev/metis*") + glob.glob("/dev/axl*"))
