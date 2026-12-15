@@ -1372,11 +1372,10 @@ class VoyagerRuntime(BaseRuntime):
                 pm = stream.add_pipeline(network=self.network_yaml(g.spec), sources=[s for _, s in missing])
                 self._register_group(PipelineGroup(g.spec, [c for c, _ in missing], [s for _, s in missing]), pm)
             else:
-                for cam, src in missing:
-                    sid = stream.add_source(src, pipeline=pm)  # pass the PipeManager, not an index
-                    self._sid_to_cam[int(sid)] = cam
-                    self._cam_to_sid[cam] = int(sid)
-                    self.camera_state[cam] = "connecting"
+                # Voyager SDK 1.6.0 stream.add_source() raises "'Environment' object has no attribute
+                # 'low_latency'" after pausing the live GStreamer pipeline, leaving it permanently frozen.
+                # Fall back to a clean full stream rebuild in apply_plan().
+                raise RuntimeError("Voyager SDK 1.6.0 add_source unsupported; triggering clean rebuild")
         # 3. drop pipelines that no longer serve any camera
         for name in [n for n in self._pipes if n not in {g.network for g in new.groups}]:
             stream.remove_pipeline(self._pipes.pop(name))
@@ -1530,23 +1529,16 @@ class VoyagerRuntime(BaseRuntime):
                         g = plan.group_for(cam) if plan else None
                         if self._stopping or g is None or self._stream is None:
                             return
-                        src = g.sources[g.camera_ids.index(cam)]
                         try:
-                            self._remove_cam(cam)
-                            pm = self._pipes.get(g.network)
-                            if pm is None:
-                                pm = self._stream.add_pipeline(network=self.network_yaml(g.spec), sources=[src])
-                                self._register_group(PipelineGroup(g.spec, [cam], [src]), pm)
-                            else:
-                                sid = self._stream.add_source(src, pipeline=pm)
-                                self._sid_to_cam[int(sid)] = cam
-                                self._cam_to_sid[cam] = int(sid)
-                                self.camera_state[cam] = "connecting"
-                            self.on_event(cam, "info", "reconnected")
+                            # Voyager SDK 1.6.0 stream.add_source() throws "'Environment' object has no
+                            # attribute 'low_latency'" after pausing the live GStreamer pipeline, wedging
+                            # all active cameras. Perform a clean full rebuild once the camera is back online.
+                            self.on_event(cam, "info", "camera back online; rebuilding stream to attach")
+                            self._rebuild(plan)
                             return
                         except Exception as e:
                             self.camera_state[cam] = "error"
-                            self.on_event(cam, "warning", f"reconnect failed: {e}")
+                            self.on_event(cam, "warning", f"reconnect rebuild failed: {e}")
             finally:
                 self._reconnecting.discard(cam)
 
