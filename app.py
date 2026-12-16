@@ -101,7 +101,7 @@ def main():
     parser.add_argument("--aipu-cores", type=int, default=None, help="Override number of AIPU cores (1, 2, or 4)")
     parser.add_argument("--headless", action="store_true", help="Run in strict headless mode (unsets DISPLAY and disables GUI probes)")
     parser.add_argument("--hdmi", action="store_true", help="Enable direct fullscreen HDMI video output (via DRM/KMS kmssink or desktop window)")
-    parser.add_argument("--hdmi-backend", type=str, choices=["auto", "kms", "window"], default=None, help="Override HDMI output backend (auto, kms, or window)")
+    parser.add_argument("--hdmi-backend", type=str, choices=["auto", "kms", "window", "kiosk"], default=None, help="Override HDMI output backend (auto, kms, window, or kiosk for full interactive dashboard)")
     parser.add_argument("--hdmi-view", type=str, default=None, help="HDMI view target: 'grid' (default) or a specific camera ID")
     parser.add_argument("--web", action="store_true", default=False, help="Enable local network web dashboard interface")
     parser.add_argument("--no-web", action="store_true", help="Disable web dashboard interface")
@@ -258,7 +258,10 @@ def main():
         web_server.start_background()
         if hasattr(pipeline, "hdmi"):
             proto = "https" if web_server.use_https else "http"
-            pipeline.hdmi.set_dashboard_url(f"{proto}://{web_server.local_ip}:{web_server.port}")
+            pipeline.hdmi.set_dashboard_url(
+                f"{proto}://{web_server.local_ip}:{web_server.port}",
+                local_url=f"{proto}://127.0.0.1:{web_server.port}",
+            )
 
     start_state: dict = {"done": False, "error": None, "t0": time.time()}
 

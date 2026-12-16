@@ -241,6 +241,64 @@ class TestHdmiOutput(unittest.TestCase):
         finally:
             hub.stop()
 
+    def test_hdmi_kiosk_backend_and_zero_raw_overhead(self):
+        """Verifies interactive HDMI kiosk backend resolves cleanly, builds kiosk args, and skips raw BGR subscription."""
+        from src.render.hdmi_output import _BrowserKioskSink
+
+        self.assertEqual(resolve_hdmi_backends("kiosk"), ["kiosk"])
+
+        cmd = _BrowserKioskSink.build_browser_cmd(
+            "chromium", "/usr/bin/chromium-browser", "http://127.0.0.1:8000/?kiosk=1", "/tmp/prof"
+        )
+        self.assertIn("--kiosk", cmd)
+        self.assertIn("--app=http://127.0.0.1:8000/?kiosk=1", cmd)
+        self.assertIn("--user-data-dir=/tmp/prof", cmd)
+
+        class _FakeKioskSink:
+            name = "kiosk"
+            pushes_frames = False
+
+            def __init__(self):
+                self.opened = False
+                self.closed = False
+
+            def open(self, w, h, fps):
+                self.opened = True
+                return True, "fake kiosk active"
+
+            def is_alive(self):
+                return self.opened and not self.closed
+
+            def push(self, frame):
+                raise AssertionError("kiosk backend must not push raw BGR frames")
+
+            def close(self):
+                self.closed = True
+
+        hub = PreviewHub(lambda f, p: f)
+        sink = _FakeKioskSink()
+        hdmi = HdmiDisplayOutput(
+            hub,
+            config={"enabled": True, "backend": "kiosk", "retry_interval_s": 0.1},
+            sink_factory=lambda b: sink,
+        )
+        hdmi.set_dashboard_url("http://192.168.1.121:8000", local_url="http://127.0.0.1:8000")
+        try:
+            hdmi.start()
+            deadline = time.time() + 2.0
+            while not sink.opened and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(sink.opened)
+            st = hdmi.status()
+            self.assertTrue(st["active"])
+            self.assertEqual(st["backend"], "kiosk")
+            # Zero raw BGR frame viewers registered on PreviewHub
+            self.assertEqual(hub.viewer_count(), 0)
+        finally:
+            hdmi.stop()
+            hub.stop()
+            self.assertTrue(sink.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

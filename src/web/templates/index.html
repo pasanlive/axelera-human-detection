@@ -1195,6 +1195,10 @@
         </div>
 
         <div class="header-actions">
+            <div class="system-pill" id="header-lan-url-pill" style="display:none; background:rgba(56,189,248,0.12); border-color:rgba(56,189,248,0.35); color:var(--text-main);" title="Open this URL from another device on the same network">
+                <span>🌐</span>
+                <span id="header-lan-url-text" style="font-family:var(--font-mono); font-size:0.78rem;"></span>
+            </div>
             <button class="theme-toggle-btn" id="theme-btn" onclick="toggleTheme()" title="Switch Dark/Light Theme">
                 <span id="theme-icon">🌙</span>
             </button>
@@ -2470,15 +2474,43 @@
             setTimeout(() => { toast.classList.remove('show'); }, 3200);
         }
 
-        // ── Video Controls ────────────────────────────────────────────────────
+        // ── Video Controls & Kiosk Auto-Reconnect ─────────────────────────────
+        const isKioskMode = new URLSearchParams(window.location.search).get('kiosk') === '1';
+        let _mjpegRetryTimer = null;
+
+        function getStreamUrl(feedId, cacheBust = false) {
+            const base = feedId === 'grid' ? '/video_feed' : '/video_feed/' + encodeURIComponent(feedId);
+            return cacheBust ? `${base}?t=${Date.now()}` : base;
+        }
+
+        function attachMjpegAutoReconnect() {
+            const img = document.getElementById('mjpeg-stream');
+            if (!img || img.dataset.reconnectBound) return;
+            img.dataset.reconnectBound = '1';
+            img.addEventListener('error', () => {
+                if (_mjpegRetryTimer) return;
+                _mjpegRetryTimer = setTimeout(() => {
+                    _mjpegRetryTimer = null;
+                    img.src = getStreamUrl(currentFeed, true);
+                }, 3000);
+            });
+            img.addEventListener('load', () => {
+                if (_mjpegRetryTimer) {
+                    clearTimeout(_mjpegRetryTimer);
+                    _mjpegRetryTimer = null;
+                }
+            });
+        }
+
         function switchStream(feedId) {
             currentFeed = feedId;
             const img = document.getElementById('mjpeg-stream');
+            attachMjpegAutoReconnect();
             if (feedId === 'grid') {
-                img.src = '/video_feed';
+                img.src = getStreamUrl('grid', false);
                 document.getElementById('active-stream-label').innerText = 'Multi-Camera Live Grid';
             } else {
-                img.src = '/video_feed/' + encodeURIComponent(feedId);
+                img.src = getStreamUrl(feedId, false);
                 document.getElementById('active-stream-label').innerText = 'Camera Feed: ' + feedId;
             }
 
@@ -2486,6 +2518,7 @@
             const activeBtn = document.getElementById('stream-pill-' + feedId);
             if (activeBtn) activeBtn.classList.add('active');
         }
+        attachMjpegAutoReconnect();
 
         let currentAspectRatio = 'auto';
         const ASPECT_MODES = ['auto', '16:9', '4:3', 'native'];
@@ -2560,6 +2593,14 @@
                     }
                     if (data.preview_aspect_ratio) {
                         updateAspectButtonLabel(data.preview_aspect_ratio);
+                    }
+                    if (isKioskMode && data.hdmi && data.hdmi.dashboard_url) {
+                        const lanPill = document.getElementById('header-lan-url-pill');
+                        const lanTxt = document.getElementById('header-lan-url-text');
+                        if (lanPill && lanTxt) {
+                            lanTxt.innerText = data.hdmi.dashboard_url;
+                            lanPill.style.display = 'inline-flex';
+                        }
                     }
                     const resLbl = document.getElementById('video-res-label');
                     if (resLbl && Array.isArray(data.cameras)) {

@@ -20,6 +20,9 @@ from __future__ import annotations
 import glob
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -135,6 +138,22 @@ def draw_dashboard_url_overlay(canvas: np.ndarray, dashboard_url: str) -> np.nda
     return out
 
 
+def find_kiosk_browser() -> Optional[Tuple[str, str]]:
+    """Finds an installed browser suitable for fullscreen HDMI kiosk mode.
+
+    Returns ``(browser_kind, executable_path)`` where ``browser_kind`` is
+    ``'chromium'`` or ``'firefox'``, or ``None`` if no supported browser is found.
+    """
+    for exe in ("chromium-browser", "chromium", "google-chrome", "google-chrome-stable"):
+        path = shutil.which(exe)
+        if path:
+            return ("chromium", path)
+    ff = shutil.which("firefox")
+    if ff:
+        return ("firefox", ff)
+    return None
+
+
 def resolve_hdmi_backends(configured: str = "auto") -> List[str]:
     """Determines ordered HDMI backend candidates based on config and runtime environment."""
     mode = str(configured or "auto").strip().lower()
@@ -142,6 +161,8 @@ def resolve_hdmi_backends(configured: str = "auto") -> List[str]:
         return ["kms"]
     if mode == "window":
         return ["window"]
+    if mode == "kiosk":
+        return ["kiosk"]
     # Auto mode: if X11/Wayland desktop session is active, prefer fullscreen window
     # (because the desktop compositor owns DRM master on /dev/dri/card0);
     # otherwise prefer direct DRM/KMS (kmssink) for zero-overhead headless HDMI output.
@@ -333,6 +354,109 @@ class _OpenCVWindowSink(_BaseSink):
                 pass
 
 
+class _BrowserKioskSink(_BaseSink):
+    """Launches the full interactive Web Dashboard fullscreen in a kiosk browser on HDMI."""
+
+    name = "kiosk"
+    pushes_frames = False
+
+    def __init__(self, url_getter: Any, display: Optional[str] = None):
+        self._url_getter = url_getter
+        self._display = display
+        self._proc: Optional[subprocess.Popen] = None
+        self._profile_dir: Optional[str] = None
+
+    @staticmethod
+    def build_browser_cmd(kind: str, exe: str, url: str, profile_dir: str) -> List[str]:
+        if kind == "firefox":
+            return [exe, "--kiosk", url]
+        return [
+            exe,
+            "--kiosk",
+            f"--app={url}",
+            f"--user-data-dir={profile_dir}",
+            "--noerrdialogs",
+            "--disable-infobars",
+            "--disable-session-crashed-bubble",
+            "--disable-restore-session-state",
+            "--no-first-run",
+            "--autoplay-policy=no-user-gesture-required",
+            "--ignore-certificate-errors",
+            "--check-for-update-interval=31536000",
+        ]
+
+    def open(self, width: int, height: int, fps: float) -> Tuple[bool, str]:
+        disp = self._display or os.environ.get("DISPLAY") or (":0" if os.path.exists("/tmp/.X11-unix/X0") else "")
+        if not disp and not os.environ.get("WAYLAND_DISPLAY"):
+            return False, "No X11/Wayland display available (run tools/start_hdmi_dashboard.sh on the host OS)"
+
+        browser = find_kiosk_browser()
+        if browser is None:
+            return False, "No kiosk browser (chromium/chrome/firefox) found in container/PATH; run tools/start_hdmi_dashboard.sh on the host OS"
+
+        url = str(self._url_getter() or "http://127.0.0.1:8000").strip()
+        if "?" in url:
+            if "kiosk=1" not in url:
+                url = f"{url}&kiosk=1"
+        else:
+            url = f"{url}/?kiosk=1"
+
+        kind, exe = browser
+        self._profile_dir = tempfile.mkdtemp(prefix="upside-hdmi-kiosk-")
+        cmd = self.build_browser_cmd(kind, exe, url, self._profile_dir)
+
+        env = dict(os.environ)
+        if disp:
+            env["DISPLAY"] = disp
+            # Disable X11 screen blanking / DPMS best-effort
+            try:
+                subprocess.run(["xset", "s", "off", "-dpms", "s", "noblank"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            except Exception:
+                pass
+
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.4)
+            if self._proc.poll() is not None:
+                rc = self._proc.returncode
+                self._proc = None
+                return False, f"Kiosk browser ({os.path.basename(exe)}) exited immediately (code {rc})"
+            return True, f"Interactive dashboard kiosk ({os.path.basename(exe)}) -> {url}"
+        except Exception as e:
+            self._proc = None
+            return False, f"Failed to launch kiosk browser: {e}"
+
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def push(self, frame_bgr: np.ndarray) -> Tuple[bool, str]:
+        if not self.is_alive():
+            return False, "Kiosk browser closed"
+        return True, ""
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if self._profile_dir:
+            shutil.rmtree(self._profile_dir, ignore_errors=True)
+            self._profile_dir = None
+
+
 class HdmiDisplayOutput:
     """Manages continuous, non-blocking HDMI output fed directly by ``PreviewHub``."""
 
@@ -354,6 +478,7 @@ class HdmiDisplayOutput:
         self.driver_name = cfg.get("driver_name")
         self.show_dashboard_url = bool(cfg.get("show_dashboard_url", True))
         self.dashboard_url: Optional[str] = cfg.get("dashboard_url") or None
+        self.local_dashboard_url: Optional[str] = cfg.get("local_dashboard_url") or None
         self.retry_interval_s = max(1.0, float(cfg.get("retry_interval_s", 10.0)))
         self._sink_factory = sink_factory
 
@@ -390,10 +515,18 @@ class HdmiDisplayOutput:
             return self._sink_factory(backend)
         if backend == "kms":
             return _KmsGStreamerSink(connector_id=self.connector_id, driver_name=self.driver_name)
+        if backend == "kiosk":
+            return _BrowserKioskSink(
+                url_getter=lambda: self.local_dashboard_url or self.dashboard_url or "http://127.0.0.1:8000"
+            )
         return _OpenCVWindowSink(window_name=self.window_name, fullscreen=self.fullscreen)
 
     def _acquire_view(self, view_key: str) -> None:
         with self._lock:
+            if self.backend_pref == "kiosk":
+                # Kiosk browser loads the web dashboard directly over HTTP — no raw BGR subscription needed
+                self._release_view()
+                return
             if self._acquired_key == view_key:
                 return
             if self._acquired_key is not None:
@@ -447,10 +580,12 @@ class HdmiDisplayOutput:
                 self._acquire_view(new_view)
         return new_view
 
-    def set_dashboard_url(self, url: Optional[str]) -> None:
-        """Sets the Web Dashboard URL displayed on the HDMI overlay."""
+    def set_dashboard_url(self, url: Optional[str], local_url: Optional[str] = None) -> None:
+        """Sets the Web Dashboard LAN URL (and optional loopback URL for kiosk mode)."""
         with self._lock:
             self.dashboard_url = str(url).strip() if url else None
+            if local_url:
+                self.local_dashboard_url = str(local_url).strip()
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
@@ -545,49 +680,59 @@ class HdmiDisplayOutput:
                     self._stop_evt.wait(self.retry_interval_s)
                     continue
 
-                # Push an immediate splash frame so HDMI shows live signal right away
-                w, h = self.resolution
-                splash = self._make_splash_frame()
-                ok, err = sink.push(splash)
-                if not ok:
-                    with self._lock:
-                        self.last_error = err
-                        self._active_sink = None
-                        self._active_backend = None
-                    sink.close()
-                    self._stop_evt.wait(self.retry_interval_s)
-                    continue
-
-                while not self._stop_evt.is_set():
-                    cur_view = self.view
-                    if cur_view != last_view:
-                        last_view = cur_view
-                        last_seq = -1
-
-                    item = self.preview.wait_next_frame(cur_view, last_seq=last_seq, timeout=max(0.2, frame_interval * 2.0))
-                    if self._stop_evt.is_set():
-                        break
-                    if item is None:
-                        # Keep HDMI plane alive with latest frame or splash while cameras connect
-                        latest = self.preview.latest_frame(cur_view)
-                        if latest is None:
-                            ok, err = sink.push(splash)
-                            if not ok:
-                                break
-                        continue
-
-                    seq, raw_frame = item
-                    last_seq = seq
-                    canvas = fit_frame_to_canvas(raw_frame, w, h)
-                    if self.show_dashboard_url and self.dashboard_url:
-                        canvas = draw_dashboard_url_overlay(canvas, self.dashboard_url)
-                    ok, err = sink.push(canvas)
+                if not getattr(sink, "pushes_frames", True):
+                    # Interactive browser kiosk backend: supervise process health without pushing BGR frames
+                    while not self._stop_evt.is_set():
+                        if hasattr(sink, "is_alive") and not sink.is_alive():
+                            print(f"[HDMI] Interactive kiosk browser exited; relaunching in {self.retry_interval_s:.0f}s...")
+                            with self._lock:
+                                self.last_error = "Kiosk browser closed"
+                            break
+                        self._stop_evt.wait(1.0)
+                else:
+                    # Push an immediate splash frame so HDMI shows live signal right away
+                    w, h = self.resolution
+                    splash = self._make_splash_frame()
+                    ok, err = sink.push(splash)
                     if not ok:
-                        print(f"[HDMI] Output interrupted ({err}); re-initializing in {self.retry_interval_s:.0f}s...")
                         with self._lock:
                             self.last_error = err
-                        break
-                    self.frames_displayed += 1
+                            self._active_sink = None
+                            self._active_backend = None
+                        sink.close()
+                        self._stop_evt.wait(self.retry_interval_s)
+                        continue
+
+                    while not self._stop_evt.is_set():
+                        cur_view = self.view
+                        if cur_view != last_view:
+                            last_view = cur_view
+                            last_seq = -1
+
+                        item = self.preview.wait_next_frame(cur_view, last_seq=last_seq, timeout=max(0.2, frame_interval * 2.0))
+                        if self._stop_evt.is_set():
+                            break
+                        if item is None:
+                            # Keep HDMI plane alive with latest frame or splash while cameras connect
+                            latest = self.preview.latest_frame(cur_view)
+                            if latest is None:
+                                ok, err = sink.push(splash)
+                                if not ok:
+                                    break
+                            continue
+
+                        seq, raw_frame = item
+                        last_seq = seq
+                        canvas = fit_frame_to_canvas(raw_frame, w, h)
+                        if self.show_dashboard_url and self.dashboard_url:
+                            canvas = draw_dashboard_url_overlay(canvas, self.dashboard_url)
+                        ok, err = sink.push(canvas)
+                        if not ok:
+                            print(f"[HDMI] Output interrupted ({err}); re-initializing in {self.retry_interval_s:.0f}s...")
+                            with self._lock:
+                                self.last_error = err
+                            break
+                        self.frames_displayed += 1
 
                 with self._lock:
                     self._active_sink = None
