@@ -68,11 +68,21 @@ models:
     enabled: false
     log_interval_s: 10
     sri_lanka_dmt: true
-    two_line_aspect_thresh: 2.0
+    two_line_aspect_thresh: 2.2
     deskew_enabled: true
     min_consensus_votes: 3
     window_s: 2.0
     reject_invalid_dmt: true
+    # Commercial-safe hybrid CPU OCR (PP-OCRv4/v6 ONNX via onnxruntime, Apache 2.0)
+    ocr_model_path: models/sl_plate_rec.onnx
+    ocr_dict_path: datasets/sl_plates_synth/sl_plate_dict.txt
+    ocr_workers: 2
+    ocr_min_conf: 0.5
+    plate_min_width_px: 80
+    plate_blur_threshold: 60.0
+    plate_max_shots_per_track: 5
+    debug_save_crops: false
+    debug_crops_dir: ./debug_crops
 voyager:
   sdk_path: ~/voyager-sdk
   build_root: null

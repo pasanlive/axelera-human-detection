@@ -82,7 +82,8 @@ class TestNetworkBuilder(unittest.TestCase):
             self.assertEqual(TASK_FACES in tasks, spec.face)
             self.assertEqual(TASK_FACE_EMB in tasks, spec.face and not spec.lpr)
             self.assertEqual(TASK_PLATES in tasks, spec.lpr)
-            self.assertEqual(TASK_PLATE_TEXT in tasks, spec.lpr)
+            # Legacy Axelera zoo LPRNet OCR node is replaced by async host CPU ONNX OCR
+            self.assertNotIn(TASK_PLATE_TEXT, tasks)
             # every referenced model is defined, and AIPU cores strictly equal the 4 Metis cores
             for t in net["pipeline"]:
                 self.assertIn(next(iter(t.values()))["model_name"], net["models"])

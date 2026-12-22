@@ -284,19 +284,14 @@ def build_network(spec: NetworkSpec, opts: Optional[BuildOptions] = None) -> Dic
     model_keys = [spec.pose_model]
     has_face_and_lpr = spec.face and spec.lpr
     if has_face_and_lpr:
-        # Metis AIPU has strictly 4 physical cores (0..3). When both Face and LPR
-        # are active, we run 4 models on the AIPU:
-        # 1. Pose (full frame) -> Core 0
-        # 2. RetinaFace (full frame) -> Core 1
-        # 3. Plate Detector (full frame) -> Core 2
-        # 4. LPRNet (plate text OCR) -> Core 3
-        # FaceNet (face embedding) is offloaded to the host CPU (PyTorch) via
-        # FaceEmbedderCPU, avoiding hardware core overflow and GStreamer SIGABRT crashes.
-        model_keys += ["retinaface", "plate_detector", "lprnet"]
+        # Metis AIPU runs Pose, RetinaFace, and YOLOv8n License Plate Detector.
+        # Plate OCR runs asynchronously on the host CPU via ONNXRuntime (anpr/anpr_worker.py),
+        # replacing the legacy Axelera zoo LPRNet node.
+        model_keys += ["retinaface", "plate_detector"]
     elif spec.face:
         model_keys += ["retinaface", "facenet"]
     elif spec.lpr:
-        model_keys += ["plate_detector", "lprnet"]
+        model_keys += ["plate_detector"]
     cores = _allocate_cores(model_keys)
 
     pose_name = _MODEL_DEFS[spec.pose_model]["name"]
@@ -443,27 +438,8 @@ def build_network(spec: NetworkSpec, opts: Optional[BuildOptions] = None) -> Dic
                 }
             }
         )
-        pipeline.append(
-            {
-                TASK_PLATE_TEXT: {
-                    "model_name": _MODEL_DEFS["lprnet"]["name"],
-                    "input": {
-                        "type": "image",
-                        "source": "roi",
-                        "where": TASK_PLATES,
-                        "which": "AREA",
-                        "top_k": opts.max_plates_per_frame,
-                        "color_format": "RGB",
-                    },
-                    "preprocess": [
-                        {"resize": {"width": 94, "height": 24}},
-                        {"torch-totensor": {"scale": False}},
-                        {"normalize": {"mean": 127.5, "std": 128}},
-                    ],
-                    "postprocess": [{"ctc-decoder": None}],
-                }
-            }
-        )
+        # Legacy Axelera zoo LPRNet OCR node removed: plate recognition now runs
+        # asynchronously on the host CPU via ONNXRuntime (anpr/anpr_worker.py).
         operators["decodeyolo"] = {"class": "DecodeYolo", "class_path": f"{_FW}/ax_models/decoders/yolo.py"}
 
     models: Dict[str, Any] = {}

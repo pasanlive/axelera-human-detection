@@ -1,0 +1,49 @@
+{
+  "total_plates": 10000,
+  "seed": 42,
+  "config": {
+    "val_ratio": 0.1,
+    "ir_ratio": 0.3,
+    "two_line_ratio": 0.35,
+    "yellow_ratio": 0.35,
+    "province_ratio": 0.7,
+    "export_split_strips": true,
+    "strip_hyphens": false,
+    "include_province_in_label": false
+  },
+  "splits": {
+    "train": 9000,
+    "val": 1000
+  },
+  "gt_entries": {
+    "train": 15392,
+    "val": 1750,
+    "total": 17142
+  },
+  "split_strips_exported": {
+    "train": 6392,
+    "val": 750,
+    "total": 7142
+  },
+  "by_format": {
+    "modern_3letter": 4907,
+    "modern_2letter": 2619,
+    "older_numeric": 2474
+  },
+  "by_layout": {
+    "single_line": 6429,
+    "two_line": 3571
+  },
+  "by_color": {
+    "white": 6386,
+    "yellow": 3614
+  },
+  "by_lighting": {
+    "day": 6994,
+    "ir_night": 3006
+  },
+  "by_province": {
+    "with_province": 5900,
+    "without_province": 4100
+  }
+}

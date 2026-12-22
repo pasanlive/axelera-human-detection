@@ -137,11 +137,29 @@ class MultiCameraPipeline:
         # ── License Plate Recognizer Settings ────────────────────────────────
         plate_cfg = models_cfg.get("license_plate_recognizer", {}) or {}
         self.sri_lanka_dmt = bool(plate_cfg.get("sri_lanka_dmt", True))
-        self.two_line_aspect_thresh = float(plate_cfg.get("two_line_aspect_thresh", 2.0))
+        self.two_line_aspect_thresh = float(plate_cfg.get("two_line_aspect_thresh", 2.2))
         self.plate_deskew_enabled = bool(plate_cfg.get("deskew_enabled", True))
         self.min_consensus_votes = int(plate_cfg.get("min_consensus_votes", 3))
         self.plate_window_s = float(plate_cfg.get("window_s", 2.0))
         self.reject_invalid_dmt = bool(plate_cfg.get("reject_invalid_dmt", True))
+
+        # Hybrid CPU ONNX OCR worker (Apache 2.0 PP-OCR recognition-only)
+        from anpr.anpr_worker import ANPRWorker
+        self.anpr_worker = ANPRWorker(
+            ocr_model_path=os.environ.get("OCR_MODEL_PATH") or plate_cfg.get("ocr_model_path"),
+            ocr_dict_path=os.environ.get("OCR_DICT_PATH") or plate_cfg.get("ocr_dict_path"),
+            ocr_workers=int(plate_cfg.get("ocr_workers", 2)),
+            ocr_min_conf=float(plate_cfg.get("ocr_min_conf", 0.5)),
+            plate_min_width_px=int(plate_cfg.get("plate_min_width_px", 80)),
+            plate_blur_threshold=float(plate_cfg.get("plate_blur_threshold", 60.0)),
+            plate_max_shots_per_track=int(plate_cfg.get("plate_max_shots_per_track", 5)),
+            debug_save_crops=bool(plate_cfg.get("debug_save_crops", False)),
+            debug_crops_dir=str(plate_cfg.get("debug_crops_dir", "./debug_crops")),
+        )
+        # Per-camera active plate tracks for IoU association & expiration finalization:
+        # cam_id -> {track_key: {"bbox": [x1,y1,x2,y2], "last_seen": float}}
+        self._active_plate_tracks: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._next_plate_track_seq: int = 1
 
         # ── Databases ────────────────────────────────────────────────────────
         self.face_db = FaceDatabase(
@@ -846,13 +864,75 @@ class MultiCameraPipeline:
                 if k[0] == cam_id and k[1] not in track_ids:
                     self._face_thumb_cache.pop(k, None)
 
-        # Plates → temporal character fusion & throttled logging
-        plates_out = fa.plates if self.is_model_enabled("license_plate_recognizer", cam_id) else []
+        # Plates → async CPU ONNX OCR (ANPRWorker) + track expiration finalization
+        lpr_on = self.is_model_enabled("license_plate_recognizer", cam_id)
+        plates_out = fa.plates if lpr_on else []
         confirmed_plates = []
+        cam_plate_tracks = self._active_plate_tracks.setdefault(cam_id, {})
+
+        def _match_or_create_plate_track(p_dict: Dict[str, Any]) -> str:
+            raw_tid = p_dict.get("track_id")
+            bbox = p_dict.get("bbox")
+            if raw_tid is not None:
+                tk = f"{cam_id}:t{raw_tid}"
+                cam_plate_tracks[tk] = {"bbox": bbox, "last_seen": now}
+                return tk
+            best_tk = None
+            best_iou = 0.25
+            if bbox and len(bbox) >= 4:
+                bx1, by1, bx2, by2 = bbox[0], bbox[1], bbox[2], bbox[3]
+                b_area = max(1.0, (bx2 - bx1) * (by2 - by1))
+                for tk, info in cam_plate_tracks.items():
+                    ob = info.get("bbox")
+                    if not ob or len(ob) < 4:
+                        continue
+                    ix1 = max(bx1, ob[0])
+                    iy1 = max(by1, ob[1])
+                    ix2 = min(bx2, ob[2])
+                    iy2 = min(by2, ob[3])
+                    if ix2 > ix1 and iy2 > iy1:
+                        inter = (ix2 - ix1) * (iy2 - iy1)
+                        o_area = max(1.0, (ob[2] - ob[0]) * (ob[3] - ob[1]))
+                        iou = inter / (b_area + o_area - inter)
+                        if iou > best_iou:
+                            best_iou = iou
+                            best_tk = tk
+            if best_tk is None:
+                best_tk = f"{cam_id}:p{self._next_plate_track_seq}"
+                self._next_plate_track_seq += 1
+            cam_plate_tracks[best_tk] = {"bbox": bbox, "last_seen": now}
+            return best_tk
+
         for p in plates_out:
+            track_key = _match_or_create_plate_track(p)
+            p["track_id"] = track_key
+
+            # Feed detected plate bbox into non-blocking CPU OCR worker
+            bbox = p.get("bbox")
+            if bbox and len(bbox) >= 4 and self.anpr_worker.engine.is_ready:
+                fr = _get_frame()
+                if fr is not None:
+                    self.anpr_worker.submit(
+                        track_id=track_key,
+                        frame_bgr=fr,
+                        bbox=bbox,
+                        det_conf=float(p.get("confidence", 0.0)),
+                        meta={"camera_id": cam_id},
+                    )
+
+            # Attach live voted plate from CPU OCR if available
+            voted = self.anpr_worker.get_best(track_key)
+            if voted.get("plate"):
+                p["plate_text"] = voted["plate"]
+                p["province"] = voted.get("province")
+                p["vote_count"] = voted["valid_frames"]
+                p["confirmed"] = voted["valid_frames"] >= self.min_consensus_votes
+                confirmed_plates.append(p)
+                continue
+
+            # Fallback for pre-populated plate_text (e.g. SimulatedRuntime)
             raw_text = p.get("plate_text", "")
             if len(raw_text) >= 2:
-                # In-memory temporal character consensus voting with Sri Lankan DMT support
                 fused_text, fused_conf = self.plate_db.fuse_plate(
                     cam_id=cam_id,
                     plate_text=raw_text,
@@ -874,7 +954,6 @@ class MultiCameraPipeline:
                     if not DMT_PLATE_REGEX.match(fused_text):
                         continue
 
-                # Confirm and log once consensus vote threshold is reached
                 if vote_count >= self.min_consensus_votes:
                     p["confirmed"] = True
                     confirmed_plates.append(p)
@@ -887,6 +966,28 @@ class MultiCameraPipeline:
                     confirmed_plates.append(p)
             else:
                 confirmed_plates.append(p)
+
+        # Finalize expired plate tracks and emit finalized plate events
+        if lpr_on and cam_plate_tracks:
+            expired_keys = [
+                tk for tk, info in list(cam_plate_tracks.items())
+                if (now - float(info.get("last_seen", 0.0))) > self.plate_window_s
+            ]
+            for tk in expired_keys:
+                cam_plate_tracks.pop(tk, None)
+                final = self.anpr_worker.finalize_track(tk)
+                plate_str = final.get("plate")
+                if plate_str:
+                    avg_c = final["confidence_sum"] / max(1, final["valid_frames"])
+                    key = (cam_id, plate_str)
+                    if now - self._plate_last_logged.get(key, 0.0) >= self.plate_log_interval_s:
+                        self._plate_last_logged[key] = now
+                        self.plate_db.log_plate(plate_str, cam_id, min(1.0, avg_c), 1.0, now=now)
+                        self._record_event(
+                            cam_id,
+                            "plate",
+                            f"Plate {plate_str}" + (f" ({final['province']})" if final.get("province") else ""),
+                        )
         plates_out = confirmed_plates
 
         # Zone crossing on tracked centroids (zones are defined in main-stream pixels)
@@ -1140,7 +1241,7 @@ class MultiCameraPipeline:
                 "description": "YOLOv8n plate detector → LPRNet OCR on Metis (zoo weights trained on CCPD plates)",
                 "enabled": st("license_plate_recognizer"),
                 "inferencing": running and st("license_plate_recognizer"), "backend": backend,
-                "weights": "yolov8n-license-plate + lprnet (INT8)", "input_size": [640, 640],
+                "weights": "yolov8n-license-plate (Metis) + PP-OCR ONNX (CPU)", "input_size": [640, 640],
                 "fps_cadence": cadence, "icon": "hash", "category": "model_zoo",
             },
             {
@@ -1196,6 +1297,10 @@ class MultiCameraPipeline:
         self._replan_evt.set()
         try:
             self.hdmi.stop()
+        except Exception:
+            pass
+        try:
+            self.anpr_worker.stop()
         except Exception:
             pass
         try:

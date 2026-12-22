@@ -1,17 +1,25 @@
-# Runtime dependencies (Metis host).
+# Runtime & Tooling Dependencies (Metis host / development).
 #
-# The Axelera Voyager SDK 1.6 (axelera.app, GStreamer plugins, compiler) is NOT on PyPI:
-# install it with the SDK installer and run the app from its virtualenv:
-#   source ~/voyager-sdk/venv/bin/activate && pip install -r requirements.txt
-# On RK3588 also install the Rockchip MPP GStreamer plugins for hardware decode:
-#   sudo apt install gstreamer1.0-rockchip1   (package name varies by BSP)
+# System / SDK packages NOT installed from PyPI:
+# - Axelera Voyager SDK 1.6 (axelera.app, GStreamer plugins, PyTorch, compiler):
+#     install with the SDK installer and run from its virtualenv:
+#     source ~/voyager-sdk/venv/bin/activate && pip install -r requirements.txt
+# - PyGObject / GStreamer bindings (gi): sudo apt install python3-gi gir1.2-gstreamer-1.0
+# - Rockchip MPP hardware decode on RK3588: sudo apt install gstreamer1.0-rockchip1
 #
-# No PyTorch / Ultralytics / ONNXRuntime: all inference runs on the Metis AIPU.
+# Core Pipeline & Synthetic Dataset Generation
 numpy>=1.23.0
-opencv-python>=4.8.0      # preview overlay drawing + JPEG encoding only
+opencv-python>=4.8.0      # preview overlay drawing, JPEG encoding, plate augmentation
+onnxruntime>=1.16.0       # recognition-only CPU OCR (PP-OCR ONNX, Apache 2.0)
+Pillow>=10.0.0            # TrueType font rendering for tools/generate_sl_plates.py
 pyyaml>=6.0
 
-# Web Dashboard Server Dependencies
+# Web Dashboard, HTTPS & Network Discovery
 Flask>=2.3.0
 Flask-CORS>=4.0.0
 psutil>=5.9.0
+cryptography>=41.0.0      # automatic self-signed TLS cert generation in src/web/server.py
+netifaces>=0.11.0         # LAN interface/subnet detection in tools/discover_cameras.py
+
+# Testing
+pytest>=7.4.0
