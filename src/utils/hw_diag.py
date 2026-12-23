@@ -424,22 +424,33 @@ class HardwareWatchdog:
         if not axdev:
             return False
 
-        cmd = [axdev]
+        cmds: List[List[str]] = []
         if clock_mhz is not None:
-            cmd.extend(["--set-clock", str(int(clock_mhz))])
+            # Set both system clock and all 4 AIPU core clocks (0-3) explicitly
+            cmds.append([axdev, "--set-clock", str(int(clock_mhz)), "--set-core-clock", f"0-3:{int(clock_mhz)}"])
         if mvm_limit:
-            cmd.extend(["--set-mvm-limitation", str(mvm_limit)])
+            cmds.append([axdev, "--set-mvm-limitation", str(mvm_limit)])
 
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if res.returncode != 0:
-                res = subprocess.run(["sudo", "-n"] + cmd, capture_output=True, text=True, timeout=10)
-            if res.returncode == 0:
-                out = res.stdout.strip().replace("\n", " | ")
-                print(f"[METIS HW] Applied stable clock profile ({clock_mhz}MHz): {out}")
-                return True
-        except Exception as e:
-            print(f"[METIS HW] Note: Could not apply clock profile: {e}")
+        applied_any = False
+        last_out = ""
+        for cmd in cmds:
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                if res.returncode != 0:
+                    res = subprocess.run(["sudo", "-n"] + cmd, capture_output=True, text=True, timeout=10)
+                if res.returncode != 0 and "--set-core-clock" in cmd and clock_mhz is not None:
+                    # Fallback if axdevice version doesn't accept 0-3:<mhz> format
+                    fallback = [axdev, "--set-clock", str(int(clock_mhz))]
+                    res = subprocess.run(fallback, capture_output=True, text=True, timeout=10)
+                if res.returncode == 0:
+                    applied_any = True
+                    last_out = res.stdout.strip().replace("\n", " | ")
+            except Exception as e:
+                print(f"[METIS HW] Note: Could not apply clock profile ({' '.join(cmd)}): {e}")
+
+        if applied_any:
+            print(f"[METIS HW] Applied stable clock profile ({clock_mhz}MHz, mvm={mvm_limit or '100%'}): {last_out}")
+            return True
         return False
 
     def start(self) -> None:
