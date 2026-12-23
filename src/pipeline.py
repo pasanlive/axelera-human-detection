@@ -42,6 +42,7 @@ from src.voyager.capacity_planner import (
     CapacityBudgets,
     CapacityPlan,
     CapacityPlanner,
+    normalize_rotation,
 )
 from src.voyager.result_parser import FrameAnalysis
 
@@ -276,6 +277,7 @@ class MultiCameraPipeline:
                 native_fps=float(c.get("native_fps", 25)),
                 features=self._camera_features(c["id"]),
                 transport=c.get("transport", "auto"),
+                rotation=normalize_rotation(c.get("rotation", 0)),
             ))
         return specs
 
@@ -434,6 +436,7 @@ class MultiCameraPipeline:
         for k in ("source_sub", "main_resolution", "sub_resolution", "native_fps", "features", "transport"):
             if cam_cfg.get(k) is not None:
                 entry[k] = cam_cfg[k]
+        entry["rotation"] = normalize_rotation(cam_cfg.get("rotation", 0))
         cams.append(entry)
         self._persist_config()
         self.request_replan()
@@ -468,6 +471,7 @@ class MultiCameraPipeline:
             for k in ("source_sub", "main_resolution", "sub_resolution", "native_fps", "features", "transport"):
                 if cam_cfg.get(k) is not None:
                     entry[k] = cam_cfg[k]
+            entry["rotation"] = normalize_rotation(cam_cfg.get("rotation", 0))
             added.append(entry)
 
         cams.extend(added)
@@ -498,6 +502,17 @@ class MultiCameraPipeline:
                 return True
         return False
 
+    def set_camera_rotation(self, cam_id: str, rotation: Any) -> Optional[int]:
+        """Updates a camera's clockwise image rotation (0, 90, 180, 270), persists config, and replans."""
+        rot = normalize_rotation(rotation)
+        for c in self.config.get("cameras", []) or []:
+            if c["id"] == cam_id:
+                c["rotation"] = rot
+                self._persist_config()
+                self.request_replan()
+                return rot
+        return None
+
     def get_camera_status(self) -> List[Dict[str, Any]]:
         out = []
         plan = self.plan
@@ -518,6 +533,7 @@ class MultiCameraPipeline:
                 "network": group.network if group else None,
                 "features": sorted(self._camera_features(cid)),
                 "frame_size": list(latest_fs) if latest_fs else None,
+                "rotation": normalize_rotation(c.get("rotation", 0)),
             })
         return out
 

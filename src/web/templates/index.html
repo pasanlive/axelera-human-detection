@@ -1588,12 +1588,13 @@
                                         <th>Camera ID</th>
                                         <th>FPS</th>
                                         <th>Stream Mode</th>
+                                        <th>Rotation</th>
                                         <th>Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody id="cameras-table-body">
                                     <tr>
-                                        <td colspan="6" style="text-align: center; color: var(--text-dim);">Loading cameras...</td>
+                                        <td colspan="7" style="text-align: center; color: var(--text-dim);">Loading cameras...</td>
                                     </tr>
                                 </tbody>
                             </table>
@@ -1676,6 +1677,15 @@
                                 <div class="form-group">
                                     <label class="form-label">Native FPS</label>
                                     <input type="number" id="new-cam-fps" class="form-input" value="15" min="1" max="60">
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Image Rotation</label>
+                                    <select id="new-cam-rotation" class="form-input">
+                                        <option value="0" selected>0° (Normal)</option>
+                                        <option value="90">90° Clockwise</option>
+                                        <option value="180">180° (Upside Down)</option>
+                                        <option value="270">270° Clockwise</option>
+                                    </select>
                                 </div>
                             </div>
                             <button class="btn-quick primary" onclick="submitAddCamera()">
@@ -3146,12 +3156,13 @@
 
                     const cams = data.cameras || [];
                     if (cams.length === 0) {
-                        tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-dim);">No cameras configured yet.</td></tr>';
+                        tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-dim);">No cameras configured yet.</td></tr>';
                         return;
                     }
 
                     let html = '';
                     cams.forEach(c => {
+                        const rot = parseInt(c.rotation || 0, 10);
                         html += `
                             <tr>
                                 <td>
@@ -3162,6 +3173,14 @@
                                 <td style="font-family: var(--font-mono);">${c.id}</td>
                                 <td>${c.fps || 0.0} FPS</td>
                                 <td>${c.stream || 'Sub stream'}</td>
+                                <td>
+                                    <select class="form-input" style="padding: 0.2rem 0.45rem; font-size: 0.78rem; width: auto; min-width: 78px;" onchange="setCameraRotation('${c.id}', parseInt(this.value, 10))">
+                                        <option value="0" ${rot === 0 ? 'selected' : ''}>0°</option>
+                                        <option value="90" ${rot === 90 ? 'selected' : ''}>90°</option>
+                                        <option value="180" ${rot === 180 ? 'selected' : ''}>180°</option>
+                                        <option value="270" ${rot === 270 ? 'selected' : ''}>270°</option>
+                                    </select>
+                                </td>
                                 <td>
                                     <button class="btn-quick" style="padding: 0.25rem 0.5rem; font-size: 0.75rem;" onclick="toggleCameraEnable('${c.id}', ${!c.enabled})">
                                         ${c.enabled ? 'Disable' : 'Enable'}
@@ -3188,6 +3207,24 @@
                     }
                 })
                 .catch(() => {});
+        }
+
+        function setCameraRotation(camId, rotation) {
+            fetch(`/api/cameras/${encodeURIComponent(camId)}/rotation`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ rotation: rotation })
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (data.success) {
+                    showToast(`Camera ${camId} rotation set to ${data.rotation}°`);
+                    fetchCameras();
+                } else {
+                    showToast('Rotation update failed: ' + (data.error || 'Unknown error'), true);
+                }
+            })
+            .catch(e => showToast('Error: ' + e, true));
         }
 
         function toggleCameraEnable(camId, enable) {
@@ -3221,6 +3258,8 @@
             const source = document.getElementById('new-cam-source').value.trim();
             const sub = document.getElementById('new-cam-sub').value.trim();
             const fps = parseInt(document.getElementById('new-cam-fps').value, 10) || 15;
+            const rotEl = document.getElementById('new-cam-rotation');
+            const rotation = rotEl ? (parseInt(rotEl.value, 10) || 0) : 0;
 
             if (!source) {
                 showToast('Camera RTSP source URL is required', true);
@@ -3229,10 +3268,11 @@
 
             const payload = {
                 id: id || undefined,
-                name: name,
+                name: name || undefined,
                 source: source,
                 source_sub: sub || undefined,
                 native_fps: fps,
+                rotation: rotation,
                 enabled: true
             };
 

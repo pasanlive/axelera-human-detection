@@ -66,6 +66,22 @@ DEFAULT_MODEL_FPS: Dict[str, float] = {
 }
 
 
+VALID_ROTATIONS: Tuple[int, ...] = (0, 90, 180, 270)
+
+
+def normalize_rotation(value: Any) -> int:
+    """Validates and normalizes a camera rotation angle to 0, 90, 180, or 270 degrees clockwise."""
+    if value is None or value == "":
+        return 0
+    try:
+        deg = int(value) % 360
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid camera rotation {value!r}; expected one of 0, 90, 180, 270") from exc
+    if deg not in VALID_ROTATIONS:
+        raise ValueError(f"Invalid camera rotation {value!r}; expected one of 0, 90, 180, 270")
+    return deg
+
+
 @dataclass
 class CameraSpec:
     id: str
@@ -77,6 +93,7 @@ class CameraSpec:
     native_fps: float = 25.0
     features: FrozenSet[str] = frozenset()
     transport: str = "auto"
+    rotation: int = 0
 
     def stream_for(self, tier: Tier) -> Tuple[str, Tuple[int, int], str]:
         """(url, resolution, actual_stream) for the tier - falls back to main if no sub stream."""

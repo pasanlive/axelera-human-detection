@@ -140,6 +140,13 @@ class BaseRuntime:
 
 _VOYAGER_INPUT_PATCHED = False
 _CAMERA_TRANSPORTS: dict[str, str] = {}
+_CAMERA_ROTATIONS: dict[str, int] = {}
+
+_ROTATION_TO_VIDEOFLIP: dict[int, str] = {
+    90: "clockwise",
+    180: "rotate-180",
+    270: "counterclockwise",
+}
 _TRACKING_BUILD_ELEMENTS = False
 _ACTIVE_BUILD_ELEMENTS: List[Any] = []
 _BUILD_ELEMENTS_LOCK = threading.Lock()
@@ -216,6 +223,35 @@ def get_camera_transport(url: str) -> str:
     import re
     clean = re.sub(r"://[^@]+@", "://", url)
     return _CAMERA_TRANSPORTS.get(clean, "auto")
+
+
+def register_camera_rotation(url: str, rotation: int) -> None:
+    """Registers camera-specific image rotation (0, 90, 180, 270 degrees clockwise)."""
+    if not url:
+        return
+    rot = int(rotation or 0) % 360
+    if rot not in (0, 90, 180, 270):
+        rot = 0
+    _CAMERA_ROTATIONS[url] = rot
+    import re
+    clean = re.sub(r"://[^@]+@", "://", url)
+    _CAMERA_ROTATIONS[clean] = rot
+
+
+def get_camera_rotation(url: str) -> int:
+    """Returns configured clockwise rotation (0, 90, 180, 270) for a camera stream URL."""
+    if not url:
+        return 0
+    if url in _CAMERA_ROTATIONS:
+        return _CAMERA_ROTATIONS[url]
+    import re
+    clean = re.sub(r"://[^@]+@", "://", url)
+    return _CAMERA_ROTATIONS.get(clean, 0)
+
+
+def rotation_to_videoflip_method(rotation: int) -> Optional[str]:
+    """Maps clockwise degrees (0, 90, 180, 270) to GStreamer videoflip method name."""
+    return _ROTATION_TO_VIDEOFLIP.get(int(rotation or 0) % 360)
 
 
 _RTSP_FPS_CAP: int = 0
@@ -769,6 +805,19 @@ def _patch_voyager_stream_input() -> None:
             global _RTSP_FPS_CAP
             _RTSP_FPS_CAP = max(0, int(target_fps))
 
+        # Apply per-camera image rotation BEFORE axinplace / axinferencenet so all Metis
+        # AI models (pose, face, ANPR) and previews receive upright frames automatically.
+        src_loc = getattr(self._src, "location", "") or ""
+        cam_rot = get_camera_rotation(str(src_loc))
+        flip_method = rotation_to_videoflip_method(cam_rot)
+        if flip_method and hasattr(gst, "videoflip"):
+            if decodebin_link:
+                gst.videoflip(name=decodebin_link, method=flip_method)
+                decodebin_link = ''
+            else:
+                gst.videoflip(method=flip_method)
+            print(f"[GST ROTATION] stream {stream_idx}: applying videoflip method={flip_method} ({cam_rot}°)")
+
         gst.axinplace(
             name=decodebin_link,
             lib='libinplace_addstreamid.so',
@@ -910,16 +959,23 @@ class VoyagerRuntime(BaseRuntime):
 
     def apply_plan(self, plan: CapacityPlan, cameras: Dict[str, CameraSpec]) -> None:
         with self._lock:
+            old_rotations = {cid: getattr(spec, "rotation", 0) for cid, spec in self.cameras.items()}
             for cid, spec in cameras.items():
+                rot = int(getattr(spec, "rotation", 0) or 0)
                 if hasattr(spec, "source"):
                     register_camera_transport(spec.source, getattr(spec, "transport", "auto"))
+                    register_camera_rotation(spec.source, rot)
                 if getattr(spec, "source_sub", None):
                     register_camera_transport(spec.source_sub, getattr(spec, "transport", "auto"))
+                    register_camera_rotation(spec.source_sub, rot)
+            new_rotations = {cid: int(getattr(spec, "rotation", 0) or 0) for cid, spec in cameras.items()}
+            rotations_changed = (old_rotations != new_rotations)
             if self._tiling_disabled:
                 self._strip_tiling(plan)
             old = self.plan
             self.cameras = dict(cameras)
             if self._stream is not None and old is not None and self.is_running \
+                    and not rotations_changed \
                     and old.structural_key() == plan.structural_key():
                 try:
                     self._apply_incremental(old, plan)
@@ -1758,6 +1814,14 @@ class SimulatedRuntime(BaseRuntime):
             cv2.rectangle(img, (b[0], b[1]), (b[2], b[3]), (90, 110, 130), -1)
         cv2.putText(img, f"SIMULATION {cam_id}  t={t:6.1f}s", (16, h - 16),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (120, 200, 255), 1, cv2.LINE_AA)
+        spec = self.cameras.get(cam_id)
+        rot = int(getattr(spec, "rotation", 0) or 0) % 360 if spec else 0
+        if rot == 90:
+            img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+        elif rot == 180:
+            img = cv2.rotate(img, cv2.ROTATE_180)
+        elif rot == 270:
+            img = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
         return img
 
     def _loop(self) -> None:

@@ -661,6 +661,15 @@ class WebServer:
                     ok = p.set_camera_enabled(cam_id, bool(body.get("enabled", True)))
                     return (200 if ok else 404), {"success": ok, "camera_id": cam_id,
                                                   "capacity": p.get_capacity_plan()}
+                if method == "POST" and len(rest) == 2 and rest[1] == "rotation":
+                    try:
+                        rot = p.set_camera_rotation(cam_id, body.get("rotation", 0))
+                    except ValueError as e:
+                        return 400, {"success": False, "error": str(e)}
+                    if rot is None:
+                        return 404, {"success": False, "error": f"Camera '{cam_id}' not found"}
+                    return 200, {"success": True, "camera_id": cam_id, "rotation": rot,
+                                 "capacity": p.get_capacity_plan()}
             if method == "GET" and path == "/api/events":
                 return 200, {"events": list(reversed(p.events[-int(query.get("limit", 50)):]))}
 

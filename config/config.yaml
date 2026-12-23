@@ -17,6 +17,7 @@ cameras:
   - 640
   - 360
   native_fps: 15
+  rotation: 0 # Image rotation in degrees clockwise: 0, 90, 180, or 270
 - id: cam_02
   name: Lobby East
   enabled: true
@@ -29,6 +30,7 @@ cameras:
   - 640
   - 360
   native_fps: 25
+  rotation: 0 # Image rotation in degrees clockwise: 0, 90, 180, or 270
 face_db:
   path: data/face_db.json
 plate_db:
