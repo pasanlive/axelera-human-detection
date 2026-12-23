@@ -98,8 +98,10 @@ voyager:
   disable_tracers: true # Disables background axtrace processes to eliminate concurrent /dev/metis* PCIe access
   low_latency: false
   patch_voyager_input: true
-  aipu_clock_mhz: null # Keep null (default native 800 MHz); setting dynamic clock triggers hardware PLL timeout and hangs for 600s
+  aipu_clock_mhz: null # Keep null for Voyager env (AXELERA_CONFIGURE_BOARD triggers PLL hang)
   mvm_utilization: null # Keep null (default 100%); avoids hardware board manager reinit timeout
+  metis_clock_mhz: 600 # Applied via axdevice --set-clock on startup & after firmware reload (600MHz prevents 800MHz -1402 timeouts; valid: 100,200,400,600,700,800 or null)
+  metis_mvm_limit: null # Optional axdevice --set-mvm-limitation (e.g. '0-3:75') for extra power-rail headroom
   specified_frame_rate: 0 # 0 prevents videorate duplicate buffer crash (inplace_addstreamid)
   reconnect_interval_s: 5
   rtsp_preflight_probe: true # Pre-flight probe RTSP channels before allocating Metis AIPU cores

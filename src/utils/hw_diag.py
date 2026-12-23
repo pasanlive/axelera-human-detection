@@ -331,17 +331,7 @@ class HardwareWatchdog:
             # 6. Reload firmware ONLY if explicitly requested during post-crash recovery (force=True)
             if force:
                 print("[METIS HW] Post-crash hardware recovery requested; initiating firmware reload...")
-                axdev = shutil.which("axdevice")
-                if not axdev:
-                    for cand in [
-                        Path.home() / "voyager-sdk" / "venv" / "bin" / "axdevice",
-                        Path("/home/ubuntu/voyager-sdk/venv/bin/axdevice"),
-                        Path("/usr/local/bin/axdevice"),
-                    ]:
-                        if cand.exists():
-                            axdev = str(cand)
-                            break
-
+                axdev = self._find_axdevice()
                 if axdev:
                     res = subprocess.run([axdev, "--reload-firmware"], capture_output=True, text=True, timeout=15)
                     if res.returncode != 0:
@@ -354,9 +344,103 @@ class HardwareWatchdog:
                         err_out = (res.stderr or res.stdout or "").strip().replace("\n", " | ")
                         print(f"[METIS HW] Firmware reload status: {err_out[:80]}")
                         subprocess.run([axdev, "--refresh"], capture_output=True, text=True, timeout=10)
+
+            # 7. Enforce stable Metis AIPU clock/MVM profile via axdevice (persists across startup & firmware reload)
+            self.apply_metis_clock()
         except Exception as e:
             print(f"[METIS HW] Note: Device check encountered exception: {e}")
         return True
+
+    @staticmethod
+    def _find_axdevice() -> Optional[str]:
+        axdev = shutil.which("axdevice")
+        if axdev:
+            return axdev
+        for cand in [
+            Path.home() / "voyager-sdk" / "venv" / "bin" / "axdevice",
+            Path("/home/ubuntu/voyager-sdk/venv/bin/axdevice"),
+            Path("/usr/local/bin/axdevice"),
+        ]:
+            if cand.exists():
+                return str(cand)
+        return None
+
+    @staticmethod
+    def _resolve_clock_settings() -> Tuple[Optional[int], Optional[str]]:
+        """Resolves desired Metis clock (MHz) and optional MVM limit from env or active config."""
+        valid_clocks = {100, 200, 400, 600, 700, 800}
+        clock_mhz: Optional[int] = None
+        mvm_limit: Optional[str] = None
+
+        env_clk = os.environ.get("METIS_CLOCK_MHZ")
+        env_mvm = os.environ.get("METIS_MVM_LIMIT")
+
+        cfg_clk = None
+        cfg_mvm = None
+        try:
+            import yaml
+            for cfg_cand in (
+                Path.home() / ".upside-ai" / "config" / "config.yaml",
+                Path("config/config.yaml"),
+            ):
+                if cfg_cand.is_file():
+                    data = yaml.safe_load(cfg_cand.read_text(encoding="utf-8")) or {}
+                    vcfg = data.get("voyager") or {}
+                    if "metis_clock_mhz" in vcfg:
+                        cfg_clk = vcfg.get("metis_clock_mhz")
+                    if "metis_mvm_limit" in vcfg:
+                        cfg_mvm = vcfg.get("metis_mvm_limit")
+                    break
+        except Exception:
+            pass
+
+        raw_clk = env_clk if env_clk is not None else (cfg_clk if cfg_clk is not None else 600)
+        if str(raw_clk).strip().lower() not in ("", "none", "null", "0", "native"):
+            try:
+                val = int(raw_clk)
+                if val in valid_clocks:
+                    clock_mhz = val
+            except (TypeError, ValueError):
+                pass
+
+        raw_mvm = env_mvm if env_mvm is not None else cfg_mvm
+        if raw_mvm is not None and str(raw_mvm).strip().lower() not in ("", "none", "null"):
+            mvm_limit = str(raw_mvm).strip()
+
+        return clock_mhz, mvm_limit
+
+    def apply_metis_clock(
+        self,
+        clock_mhz: Optional[int] = None,
+        mvm_limit: Optional[str] = None,
+    ) -> bool:
+        """Applies Metis AIPU clock/MVM limits via axdevice to prevent 800MHz power-rail -1402 timeouts."""
+        if clock_mhz is None and mvm_limit is None:
+            clock_mhz, mvm_limit = self._resolve_clock_settings()
+        if clock_mhz is None and not mvm_limit:
+            return False
+
+        axdev = self._find_axdevice()
+        if not axdev:
+            return False
+
+        cmd = [axdev]
+        if clock_mhz is not None:
+            cmd.extend(["--set-clock", str(int(clock_mhz))])
+        if mvm_limit:
+            cmd.extend(["--set-mvm-limitation", str(mvm_limit)])
+
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            if res.returncode != 0:
+                res = subprocess.run(["sudo", "-n"] + cmd, capture_output=True, text=True, timeout=10)
+            if res.returncode == 0:
+                out = res.stdout.strip().replace("\n", " | ")
+                print(f"[METIS HW] Applied stable clock profile ({clock_mhz}MHz): {out}")
+                return True
+        except Exception as e:
+            print(f"[METIS HW] Note: Could not apply clock profile: {e}")
+        return False
 
     def start(self) -> None:
         """Starts the background diagnostic watchdog thread."""
