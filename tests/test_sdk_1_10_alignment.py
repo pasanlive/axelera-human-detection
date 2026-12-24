@@ -123,3 +123,15 @@ def test_hw_diag_driver_and_device_node_discovery():
     with patch("src.utils.hw_diag.glob.glob", side_effect=fake_glob):
         nodes = find_aipu_device_nodes()
     assert nodes == ["/dev/axelera-0-1-0", "/dev/metis-0-1-0"]
+
+
+def test_deploy_networks_filters_stock_zoo_tracker():
+    from tools.deploy_networks import needed_specs
+
+    cfg = {
+        "models": {"face_recognizer": {"enabled": True}, "license_plate_recognizer": {"enabled": False}},
+        "cameras": [{"id": "cam_01", "name": "Cam 1", "source": "rtsp://127.0.0.1/stream1"}],
+    }
+    specs = needed_specs(cfg)
+    assert all(s.pose_model != "yolov5m-v7-coco-tracker" for s in specs)
+    assert any(s.pose_model == "yolov8spose" for s in specs)

@@ -31,6 +31,7 @@ import yaml  # noqa: E402
 
 from src.voyager.capacity_planner import CapacityBudgets, CapacityPlanner, CameraSpec  # noqa: E402
 from src.voyager.network_builder import (  # noqa: E402
+    _MODEL_DEFS,
     NetworkSpec,
     all_specs,
     face_enroll_spec_yaml,
@@ -57,7 +58,9 @@ def needed_specs(cfg: dict) -> list:
             feats.add("lpr")
         cams.append(CameraSpec(c["id"], c.get("name", c["id"]), c["source"], features=frozenset(feats)))
     planner = CapacityPlanner(CapacityBudgets.from_config(cfg.get("capacity", {}) or {}))
-    specs = set(planner.required_specs(cams))
+    # Only include custom upside-* networks backed by _MODEL_DEFS; stock Model Zoo
+    # networks like 'yolov5m-v7-coco-tracker' are already registered in the SDK.
+    specs = {s for s in planner.required_specs(cams) if s.pose_model in _MODEL_DEFS}
     # Always have the plain pose networks so toggling face/LPR off never needs a compile.
     specs |= {NetworkSpec("yolov8npose"), NetworkSpec("yolov8spose")}
     return sorted(specs, key=lambda s: s.name)
@@ -91,8 +94,20 @@ def main():
     else:
         print("[deploy] No camera calibration frames found - using Model Zoo representative images.")
 
+    zoo_networks: list[str] = []
     if args.network:
-        specs = [NetworkSpec.from_name(n) for n in args.network if n != face_enroll_spec_yaml()["name"]]
+        specs = []
+        for n in args.network:
+            if n == face_enroll_spec_yaml()["name"]:
+                continue
+            try:
+                sp = NetworkSpec.from_name(n)
+                if sp.pose_model in _MODEL_DEFS:
+                    specs.append(sp)
+                else:
+                    zoo_networks.append(n)
+            except Exception:
+                zoo_networks.append(n)
         want_enroll = face_enroll_spec_yaml()["name"] in args.network
     else:
         specs = all_specs() if args.all else needed_specs(cfg)
@@ -114,17 +129,18 @@ def main():
     if args.dry_run:
         return
 
+    deploy_targets = [y.stem for y in yamls] + zoo_networks
     build_root = vcfg.get("build_root")
     failures = []
-    for y in yamls:
+    for target in deploy_targets:
         # deploy.py resolves networks by registered name (the YAML's `name:` == file stem).
-        cmd = [sys.executable, os.path.join(fw, "deploy.py"), y.stem, "--num-cal-images", str(n_cal)]
+        cmd = [sys.executable, os.path.join(fw, "deploy.py"), target, "--num-cal-images", str(n_cal)]
         if build_root:
             cmd += ["--build-root", str(Path(build_root).expanduser().resolve())]
         print(f"\n[deploy] $ {' '.join(cmd)}")
         env = dict(os.environ, AXELERA_FRAMEWORK=fw)
         if subprocess.run(cmd, cwd=fw, env=env).returncode != 0:
-            failures.append(y.stem)
+            failures.append(target)
     if failures:
         sys.exit(f"[deploy] FAILED: {failures}")
     print("\n[deploy] All networks quantized (INT8 PTQ) and compiled for Metis.")
