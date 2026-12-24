@@ -279,44 +279,104 @@ def _make_fps_cap_probe(fps_cap: int, ok_val: Any, drop_val: Any, clock_fn: Any 
     return _probe
 
 
-def _patch_voyager_stream_input() -> None:
+def resolve_aipu_tuning(
+    vcfg: Optional[Dict[str, Any]] = None,
+    sdk_ver: Optional[Tuple[int, int, int]] = None,
+) -> Dict[str, Any]:
+    """Resolves SDK-version-aware AIPU & GStreamer tuning defaults for Metis on RK3588.
+
+    - ``double_buffer``: defaults to ``True`` on Voyager SDK >= 1.10.0 (which introduced
+      refined execution queues and lazy scheduling) and ``False`` on SDK 1.6–1.9.
+      Can be overridden explicitly with ``voyager.double_buffer: true|false``.
+    - ``num_children``: defaults to ``1`` on RK3588 to serialize multi-camera submissions.
+    - ``use_dmabuf``: defaults to ``False`` (standard host heap transfers).
+    - ``disable_opencl``: defaults to ``True`` to avoid Mali GPU unified memory contention.
+    """
+    cfg = vcfg or {}
+    if sdk_ver is None:
+        from src.voyager.sdk import detect_sdk_version
+        sdk_ver = detect_sdk_version()
+
+    raw_db = cfg.get("double_buffer", "auto")
+    if raw_db is None or (isinstance(raw_db, str) and raw_db.strip().lower() == "auto"):
+        double_buffer = bool(sdk_ver is not None and sdk_ver >= (1, 10, 0))
+    else:
+        double_buffer = bool(raw_db)
+
+    raw_nc = cfg.get("num_children", "auto")
+    if raw_nc is None or (isinstance(raw_nc, str) and raw_nc.strip().lower() == "auto"):
+        num_children = 1
+    else:
+        try:
+            num_children = max(1, int(raw_nc))
+        except (TypeError, ValueError):
+            num_children = 1
+
+    use_dmabuf = bool(cfg.get("use_dmabuf", False))
+    disable_opencl = bool(cfg.get("disable_opencl", True))
+    return {
+        "sdk_version": sdk_ver,
+        "double_buffer": double_buffer,
+        "num_children": num_children,
+        "use_dmabuf": use_dmabuf,
+        "disable_opencl": disable_opencl,
+    }
+
+
+def _has_compiled_model_artifacts(model_dir: Path) -> bool:
+    """Returns True if ``model_dir`` contains valid compiled Voyager model artifacts.
+
+    Supports both legacy SDK 1.6–1.9 (``manifest.json``) and SDK 1.10+ AxModel 6.0
+    (``execution_plan.json`` or ``*.axm``).
+    """
+    if not model_dir.is_dir():
+        return False
+    if (model_dir / "execution_plan.json").is_file() or (model_dir / "manifest.json").is_file():
+        return True
+    return any(model_dir.glob("*.axm"))
+
+
+def _patch_voyager_stream_input(vcfg: Optional[Dict[str, Any]] = None) -> None:
     """Monkey-patch Axelera Voyager SDK's SinglePipeInput, gst_builder, and _build_gst_rtsp.
 
-    Resolves critical issues for RTSP cameras on embedded Metis platforms:
-    1. SDK 1.6.0 does not rate-limit RTSP camera inputs when specified_frame_rate is 0.
-       Decoded RTSP bursts dump into the AIPU at >400 FPS, overflowing the Level-Zero
-       command queue and triggering PCIe MSI timeout:
-           "waitForQueueBinaryCompletion: Wait kernel failed with return code -1301"
-           "terminate called after throwing an instance of 'L0::Exception'".
-       If specified_frame_rate > 0 was used in stock SDK, it inserted gst.videorate with
-       duplicate: True, which duplicates buffers on network jitter, causing:
-           "inplace_addstreamid: meta_key already exists" (SIGABRT).
-       Fix:
-       - Do NOT insert `gst.videorate` on live RTSP streams (GStreamer 1.20.7 `videorate`
-         aborts with `GST_BUFFER_DURATION_IS_VALID (outbuf)` on variable-framerate H.265
-         `mppvideodec` streams and fails caps negotiation on low-FPS sub-streams).
-       - Instead, attach a lightweight `Gst.PadProbeType.BUFFER` FPS cap probe on each
-         `decodebin` src pad when it links to `axinplace`. Excess frames above `target_fps`
-         are dropped cleanly with zero caps changes, zero buffer duplication, and zero sleeps.
-       - Patch `gst_builder.Builder.queue` to set `max-size-buffers: 2, leaky: 2` (GST_QUEUE_LEAK_DOWNSTREAM),
-         ensuring queues before the Metis AIPU never buffer more than 2 frames.
-       - Patch `gst_builder.Builder.appsink` to set `max-buffers: 1, drop: True` to prevent
-         backpressure accumulation.
-    2. Injects `drop-on-latency: True` into `rtspsrc` properties so that network jitter
-       or camera connection bursts drop stale backlogs instead of accumulating latency.
+    Resolves critical issues for RTSP cameras on embedded Metis platforms (SDK 1.6–1.10+):
+    1. Prevents unthrottled RTSP bursts from overflowing the Metis command queue by
+       attaching a lightweight `Gst.PadProbeType.BUFFER` FPS cap probe on each
+       `decodebin` src pad when it links to `axinplace` (instead of `gst.videorate`,
+       which crashes on VFR H.265 `mppvideodec` buffers and fails caps negotiation on
+       low-FPS sub-streams).
+    2. Patches `gst_builder.Builder.queue` to set `max-size-buffers: 1, leaky: 2`
+       (GST_QUEUE_LEAK_DOWNSTREAM) and `appsink` to `max-buffers: 1, drop: True`.
+    3. Configures `axinferencenet` using SDK-version-aware tuning (`resolve_aipu_tuning`):
+       on SDK >= 1.10.0, `double_buffer` defaults to True for improved throughput while
+       `num_children=1` keeps multi-camera scheduling deterministic on RK3588.
+    4. Configures `rtspsrc` for lossless TCP streaming with keep-alives and safe timeouts.
     """
     global _VOYAGER_INPUT_PATCHED
     if _VOYAGER_INPUT_PATCHED:
         return
 
-    # Optimize Voyager runtime for embedded Rockchip RK3588 + Metis PCIe:
-    # 1. Disable OpenCL to eliminate Mali GPU unified memory queue collisions with Metis Level-Zero.
-    # 2. Disable double-buffering so inference executes synchronously per frame (queue depth = 1).
-    # 3. Disable Linux DMA buffers (0 = host heap memory) so software-decoded frames use standard heap memory transfers.
-    os.environ["AX_DISABLE_OPENCL"] = "1"
-    os.environ["AX_OPENCL_PREFERENCE"] = "NONE"
-    os.environ["AXELERA_USE_DOUBLE_BUFFER"] = "0"
-    os.environ["AXELERA_USE_DMABUF"] = "0"
+    tuning = resolve_aipu_tuning(vcfg)
+    double_buffer = tuning["double_buffer"]
+    num_children = tuning["num_children"]
+    use_dmabuf = tuning["use_dmabuf"]
+    disable_opencl = tuning["disable_opencl"]
+    sdk_ver = tuning["sdk_version"]
+    ver_label = ".".join(str(x) for x in sdk_ver) if sdk_ver else "unknown"
+    print(
+        f"[VOYAGER SDK] Detected SDK v{ver_label} | tuning: "
+        f"double_buffer={double_buffer}, num_children={num_children}, "
+        f"dmabuf={use_dmabuf}, disable_opencl={disable_opencl}"
+    )
+
+    # Optimize Voyager runtime environment for embedded Rockchip RK3588 + Metis PCIe:
+    if disable_opencl:
+        os.environ["AX_DISABLE_OPENCL"] = "1"
+        os.environ["AX_OPENCL_PREFERENCE"] = "NONE"
+    else:
+        os.environ.pop("AX_DISABLE_OPENCL", None)
+    os.environ["AXELERA_USE_DOUBLE_BUFFER"] = "1" if double_buffer else "0"
+    os.environ["AXELERA_USE_DMABUF"] = "1" if use_dmabuf else "0"
     os.environ["AXELERA_USE_CL_DOUBLE_BUFFER"] = "0"
     os.environ.setdefault("AXELERA_RTSP_PROTOCOL", "auto")
     os.environ.setdefault("AX_WAIT_TIMEOUT_MS", "60000")
@@ -331,9 +391,10 @@ def _patch_voyager_stream_input() -> None:
     except ImportError:
         return
 
-    # Patch gst_builder._OldBuilder.queue so any queue defaults to max-size-buffers=1, leaky=downstream
+    # Patch gst_builder._OldBuilder.queue / Builder.queue so any queue defaults to max-size-buffers=1, leaky=downstream
     try:
-        _orig_builder_queue = getattr(gst_builder._OldBuilder, "queue", None)
+        target_cls = getattr(gst_builder, "_OldBuilder", None) or getattr(gst_builder, "Builder", None)
+        _orig_builder_queue = getattr(target_cls, "queue", None) if target_cls is not None else None
         if _orig_builder_queue is not None:
             def patched_builder_queue(self: Any, props: Any = None, **kwargs: Any) -> None:
                 p = dict(props or {})
@@ -347,7 +408,8 @@ def _patch_voyager_stream_input() -> None:
                 kwargs.setdefault("leaky", 2)
                 return _orig_builder_queue(self, props=p, **kwargs)
 
-            gst_builder._OldBuilder.queue = patched_builder_queue
+            if hasattr(gst_builder, "_OldBuilder"):
+                gst_builder._OldBuilder.queue = patched_builder_queue
             if hasattr(gst_builder, "Builder"):
                 gst_builder.Builder.queue = patched_builder_queue
     except Exception as e:
@@ -361,16 +423,10 @@ def _patch_voyager_stream_input() -> None:
             element.pop("props", None)
             inst = element.get("instance", "")
             if inst == "axinferencenet":
-                # Crucial for multi-camera / composite pipelines on Rockchip RK3588:
-                # Setting num_children=1 provides exactly 1 dedicated worker thread per model.
-                # This serializes multi-camera streaming threads (rtspsrc0 and rtspsrc1)
-                # entering axinferencenet, completely preventing concurrent Level-Zero command
-                # queue submissions from multiple threads that cause wait kernel -1301 and -1402 aborts.
-                # At the same time, clamping from default (4) to 1 prevents queue over-subscription.
-                element["double_buffer"] = False
-                element["num_children"] = 1
-                element["dmabuf_inputs"] = False
-                element["dmabuf_outputs"] = False
+                element["double_buffer"] = double_buffer
+                element["num_children"] = num_children
+                element["dmabuf_inputs"] = use_dmabuf
+                element["dmabuf_outputs"] = use_dmabuf
 
             elif inst == "videorate":
                 element.pop("props", None)
@@ -411,19 +467,20 @@ def _patch_voyager_stream_input() -> None:
 
             if inst == "axinferencenet":
                 for prop_name, prop_val in [
-                    ("double_buffer", False),
-                    ("num_children", 1),
-                    ("dmabuf_inputs", False),
-                    ("dmabuf_outputs", False),
+                    ("double_buffer", double_buffer),
+                    ("num_children", num_children),
+                    ("dmabuf_inputs", use_dmabuf),
+                    ("dmabuf_outputs", use_dmabuf),
                 ]:
                     try:
                         elem.set_property(prop_name, prop_val)
                     except Exception:
                         pass
-                nc = elem.get_property("num_children") if hasattr(elem, "get_property") else 0
-                dmabuf_in = elem.get_property("dmabuf_inputs") if hasattr(elem, "get_property") else None
+                db_val = elem.get_property("double_buffer") if hasattr(elem, "get_property") else double_buffer
+                nc = elem.get_property("num_children") if hasattr(elem, "get_property") else num_children
+                dmabuf_in = elem.get_property("dmabuf_inputs") if hasattr(elem, "get_property") else use_dmabuf
                 print(f"[VOYAGER HW] axinferencenet '{element.get('name', '')}' configured: "
-                      f"double_buffer=False dmabuf_inputs={dmabuf_in} num_children={nc}")
+                      f"double_buffer={db_val} dmabuf_inputs={dmabuf_in} num_children={nc}")
 
             elif inst == "appsink":
                 for prop_name, prop_val in [
@@ -845,7 +902,7 @@ class VoyagerRuntime(BaseRuntime):
 
         self.sdk = sdk_modules()
         if vcfg.get("patch_voyager_input", True):
-            _patch_voyager_stream_input()
+            _patch_voyager_stream_input(vcfg)
         self.vcfg = vcfg
         from src.voyager.sdk import resolve_networks_dir
 
@@ -910,7 +967,11 @@ class VoyagerRuntime(BaseRuntime):
         return Path(fw) / "build" if fw else None
 
     def missing_models(self, spec: NetworkSpec, yaml_path: Optional[Path] = None) -> List[str]:
-        """Models of ``spec`` whose compiled manifest is not where SDK 1.6.0 will look."""
+        """Models of ``spec`` whose compiled artifacts are missing from ``build_root``.
+
+        Accepts both legacy SDK 1.6–1.9 (``manifest.json``) and SDK 1.10+ AxModel 6.0
+        (``execution_plan.json`` or ``*.axm``).
+        """
         if spec.name == "yolov5m-v7-coco-tracker" or getattr(spec, "pose_model", "") == "yolov5m-v7-coco-tracker":
             return []
         build_root = self.resolved_build_root()
@@ -932,7 +993,9 @@ class VoyagerRuntime(BaseRuntime):
             cores = int(extra.get("aipu_cores", self.aipu_cores))
             max_comp = int(extra.get("max_compiler_cores", 1))
             deploy_cores = 1 if self.low_latency else min(cores, max_comp)
-            if not (net_dir / name / str(deploy_cores) / "manifest.json").is_file():
+            core_dir = net_dir / name / str(deploy_cores)
+            flat_dir = net_dir / name
+            if not (_has_compiled_model_artifacts(core_dir) or _has_compiled_model_artifacts(flat_dir)):
                 missing.append(f"{name}/{deploy_cores}")
         return missing
 
@@ -1104,7 +1167,7 @@ class VoyagerRuntime(BaseRuntime):
             )
         except Exception:
             pass
-        if self.disable_tracers:
+        if self.disable_tracers or getattr(sdk, "inf_tracers", None) is None:
             tracers = []
             print("[VOYAGER HW] Metis tracers disabled (zero background axtrace processes)")
         else:

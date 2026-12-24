@@ -98,6 +98,10 @@ voyager:
   disable_tracers: true # Disables background axtrace processes to eliminate concurrent /dev/metis* PCIe access
   low_latency: false
   patch_voyager_input: true
+  double_buffer: auto # 'auto' enables double_buffer on Voyager SDK >= 1.10.0 and disables on <= 1.9.x (or explicit true/false)
+  num_children: auto # 'auto' uses 1 dedicated worker thread per model on RK3588 (or explicit integer >= 1)
+  use_dmabuf: false # Keep false on RK3588 for host-heap transfer stability
+  disable_opencl: true # Disables Mali OpenCL to prevent unified memory contention with Metis AIPU
   aipu_clock_mhz: null # Keep null for Voyager env (AXELERA_CONFIGURE_BOARD triggers PLL hang)
   mvm_utilization: null # Keep null (default 100%); avoids hardware board manager reinit timeout
   metis_clock_mhz: 600 # Applied via axdevice --set-clock on startup & after firmware reload (600MHz prevents 800MHz -1402 timeouts; valid: 100,200,400,600,700,800 or null)
@@ -106,7 +110,7 @@ voyager:
   reconnect_interval_s: 5
   rtsp_preflight_probe: true # Pre-flight probe RTSP channels before allocating Metis AIPU cores
   rtsp_probe_timeout_s: 4.0 # Per-channel RTSP DESCRIBE timeout (seconds)
-  stagger_nvr_sources: false # Keep false: Voyager SDK 1.6.0 requires passing all active sources to create_inference_stream()
+  stagger_nvr_sources: false # Keep false: Voyager SDK 1.6–1.10 requires passing all active sources to create_inference_stream()
   nvr_stagger_delay_s: 0.75 # Delay between channels if stagger_nvr_sources is explicitly enabled
   thresholds:
     person_conf: 0.55

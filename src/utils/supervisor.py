@@ -163,7 +163,7 @@ class ProcessSupervisor:
         except Exception:
             pass
 
-        # 2. Check and clear any processes holding /dev/metis*
+        # 2. Check and clear any processes holding /dev/metis*, /dev/axelera*, or /dev/axl*
         try:
             holders = []
             if os.path.exists("/proc"):
@@ -173,7 +173,7 @@ class ProcessSupervisor:
                         try:
                             for fd in os.listdir(fd_dir):
                                 target = os.readlink(f"{fd_dir}/{fd}")
-                                if "metis" in target or "axl" in target:
+                                if any(k in target for k in ("metis", "axelera", "axl")):
                                     holders.append(int(pid_entry))
                                     break
                         except Exception:
@@ -181,19 +181,19 @@ class ProcessSupervisor:
             for pid in set(holders):
                 try:
                     os.kill(pid, signal.SIGKILL)
-                    actions_taken.append(f"killed rogue pid {pid} holding /dev/metis")
+                    actions_taken.append(f"killed rogue pid {pid} holding Axelera/Metis device")
                 except Exception:
                     pass
         except Exception:
             pass
 
-        # 3. Use HardwareWatchdog to verify device nodes, PCIe ASPM, single_msi, and driver binding
+        # 3. Use HardwareWatchdog to verify device nodes, PCIe ASPM, driver params, and driver binding
         try:
             wd = get_watchdog()
             wd_ok = wd.ensure_device_ready(force=reload_firmware)
             if wd_ok:
                 actions_taken.append(
-                    "verified PCIe ASPM, single_msi=1, device nodes"
+                    "verified PCIe ASPM, kernel driver params, device nodes"
                     + (" and reloaded firmware" if reload_firmware else " (skipped firmware reload for non-HW error)")
                 )
             else:

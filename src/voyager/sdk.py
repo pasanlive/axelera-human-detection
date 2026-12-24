@@ -10,10 +10,53 @@ instructions when the SDK is missing.
 from __future__ import annotations
 
 import os
+import re
 from functools import lru_cache
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 _IMPORT_ERROR: Optional[BaseException] = None
+
+
+def parse_sdk_version(raw: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    """Parses a Voyager SDK version string like '1.10.0', '1.10.0-rc1', or 'v1.6.0' into (major, minor, patch)."""
+    if not raw:
+        return None
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(raw))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+@lru_cache(maxsize=1)
+def detect_sdk_version() -> Optional[Tuple[int, int, int]]:
+    """Detects the installed Axelera Voyager SDK version, or None if unavailable."""
+    try:
+        from importlib import metadata as importlib_metadata
+        for dist_name in ("axelera-runtime", "axelera-devkit", "axelera", "voyager-sdk"):
+            try:
+                ver = parse_sdk_version(importlib_metadata.version(dist_name))
+                if ver is not None:
+                    return ver
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    for mod_name in ("axelera", "axelera.app"):
+        try:
+            mod = __import__(mod_name, fromlist=["__version__"])
+            ver = parse_sdk_version(getattr(mod, "__version__", None))
+            if ver is not None:
+                return ver
+        except Exception:
+            continue
+    return None
+
+
+def is_sdk_at_least(major: int, minor: int = 0, patch: int = 0) -> bool:
+    """Returns True if the installed Voyager SDK version is >= (major, minor, patch)."""
+    ver = detect_sdk_version()
+    return ver is not None and ver >= (major, minor, patch)
 
 
 @lru_cache(maxsize=1)
@@ -87,8 +130,12 @@ def sdk_modules() -> Any:
     from types import SimpleNamespace
 
     from axelera.app import config as ax_config
-    from axelera.app import inf_tracers
     from axelera.app.stream import create_inference_stream
+
+    try:
+        from axelera.app import inf_tracers
+    except ImportError:
+        inf_tracers = None
 
     try:
         from axelera.app import logging_utils
@@ -106,4 +153,5 @@ def sdk_modules() -> Any:
         create_inference_stream=create_inference_stream,
         FrameEventType=FrameEventType,
         logging_utils=logging_utils,
+        sdk_version=detect_sdk_version(),
     )

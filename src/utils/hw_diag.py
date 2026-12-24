@@ -117,6 +117,30 @@ def enable_crash_handler(on_crash_callback: Optional[Callable[[], None]] = None)
             pass
 
 
+AXELERA_DRIVER_MODULES = ("axelera_aipu", "metis", "axl")
+
+
+def find_aipu_device_nodes() -> List[str]:
+    """Discovers active Axelera Metis device nodes across SDK 1.6–1.10+ naming schemes.
+
+    SDK <= 1.9 uses ``/dev/metis-0:1:0``; SDK 1.10+ (``axelera_aipu`` driver) uses
+    hyphenated ``/dev/metis-0-1-0`` or ``/dev/axelera*`` device nodes.
+    """
+    nodes = set(glob.glob("/dev/metis*") + glob.glob("/dev/axelera*") + glob.glob("/dev/axl*"))
+    return sorted(nodes)
+
+
+def find_bound_aipu_pci_devices() -> List[Tuple[str, Path]]:
+    """Returns ``(driver_name, pci_symlink_path)`` for all PCIe devices bound to an Axelera driver."""
+    bound: List[Tuple[str, Path]] = []
+    for mod in AXELERA_DRIVER_MODULES:
+        drv_dir = Path(f"/sys/bus/pci/drivers/{mod}")
+        if drv_dir.is_dir():
+            for p in sorted(drv_dir.glob("0000:*")):
+                bound.append((mod, p))
+    return bound
+
+
 class HardwareWatchdog:
     """Monitors hardware health, PCIe/UIO kernel errors, and inference heartbeat."""
 
@@ -183,19 +207,24 @@ class HardwareWatchdog:
             pass
 
     def optimize_kernel_driver(self) -> None:
-        """Reports and optimizes Linux metis kernel driver parameters for Rockchip RK3588."""
+        """Reports and optimizes Linux Axelera/Metis kernel driver parameters for Rockchip RK3588.
+
+        Supports both SDK 1.10+ ``axelera_aipu`` and legacy ``metis`` / ``axl`` drivers.
+        """
         try:
             # 1. Inspect available module parameters from modinfo
-            try:
-                res_mi = subprocess.run(["modinfo", "-p", "metis"], capture_output=True, text=True, timeout=2)
-                if res_mi.returncode == 0 and res_mi.stdout.strip():
-                    parm_str = ", ".join(res_mi.stdout.strip().splitlines())
-                    print(f"[KERNEL PARMS] metis parameters: {parm_str}")
-            except Exception:
-                pass
+            for mod in AXELERA_DRIVER_MODULES:
+                try:
+                    res_mi = subprocess.run(["modinfo", "-p", mod], capture_output=True, text=True, timeout=2)
+                    if res_mi.returncode == 0 and res_mi.stdout.strip():
+                        parm_str = ", ".join(res_mi.stdout.strip().splitlines())
+                        print(f"[KERNEL PARMS] {mod} parameters: {parm_str}")
+                        break
+                except Exception:
+                    pass
 
-            # 2. Configure driver parameters dynamically via sysfs if writable (preserve current dma_poll or default to 0)
-            for mod in ("metis", "axl"):
+            # 2. Configure driver parameters dynamically via sysfs if writable (preserve current dma_poll / single_msi)
+            for mod in AXELERA_DRIVER_MODULES:
                 for param, val in [("irq_timeout", "30"), ("dma_timeout", "10")]:
                     p = Path(f"/sys/module/{mod}/parameters/{param}")
                     if p.exists():
@@ -206,35 +235,39 @@ class HardwareWatchdog:
                             pass
 
             # 3. Report active driver parameters
-            for mod in ("axl", "metis"):
-                p_msi = Path(f"/sys/module/{mod}/parameters/single_msi")
-                p_to = Path(f"/sys/module/{mod}/parameters/irq_timeout")
-                p_dto = Path(f"/sys/module/{mod}/parameters/dma_timeout")
-                p_poll = Path(f"/sys/module/{mod}/parameters/dma_poll")
-                if p_msi.exists() or p_poll.exists():
-                    msi_val = p_msi.read_text().strip() if p_msi.exists() else "unknown"
-                    to_val = p_to.read_text().strip() if p_to.exists() else "unknown"
-                    dto_val = p_dto.read_text().strip() if p_dto.exists() else "unknown"
-                    poll_val = p_poll.read_text().strip() if p_poll.exists() else "unknown"
-                    print(f"[KERNEL STATUS] Driver '{mod}' active (single_msi={msi_val}, irq_timeout={to_val}s, dma_timeout={dto_val}s, dma_poll={poll_val}).")
-                    if poll_val == "0":
-                        print(f"  [OK] {mod} dma_poll=0 active (standard interrupt DMA mode).")
-                    elif poll_val == "1":
-                        print(f"  [NOTE] {mod} dma_poll=1 active.")
-                    # Inspect actual hardware MSI vector count
-                    bound_pci = list(Path(f"/sys/bus/pci/drivers/{mod}").glob("0000:*"))
-                    if bound_pci:
-                        dev_pci_name = bound_pci[0].name
-                        msi_dir = Path(f"/sys/bus/pci/devices/{dev_pci_name}/msi_irqs")
-                        if msi_dir.exists():
-                            num_irqs = len(list(msi_dir.iterdir()))
-                            if num_irqs == 1:
-                                print(f"  [OK] Hardware MSI vector count: 1 on {dev_pci_name} (single-MSI mode).")
-                            else:
-                                print(f"  [OK] Hardware MSI vector count: {num_irqs} on {dev_pci_name} (native multi-MSI active).")
-                    break
+            for mod in AXELERA_DRIVER_MODULES:
+                mod_dir = Path(f"/sys/module/{mod}")
+                if not mod_dir.exists():
+                    continue
+                p_msi = mod_dir / "parameters" / "single_msi"
+                p_to = mod_dir / "parameters" / "irq_timeout"
+                p_dto = mod_dir / "parameters" / "dma_timeout"
+                p_poll = mod_dir / "parameters" / "dma_poll"
+                p_ver = mod_dir / "version"
+                ver_str = f" v{p_ver.read_text().strip()}" if p_ver.exists() else ""
+                msi_val = p_msi.read_text().strip() if p_msi.exists() else "n/a"
+                to_val = p_to.read_text().strip() if p_to.exists() else "n/a"
+                dto_val = p_dto.read_text().strip() if p_dto.exists() else "n/a"
+                poll_val = p_poll.read_text().strip() if p_poll.exists() else "n/a"
+                print(f"[KERNEL STATUS] Driver '{mod}'{ver_str} active (single_msi={msi_val}, irq_timeout={to_val}s, dma_timeout={dto_val}s, dma_poll={poll_val}).")
+                if poll_val == "0":
+                    print(f"  [OK] {mod} dma_poll=0 active (standard interrupt DMA mode).")
+                elif poll_val == "1":
+                    print(f"  [NOTE] {mod} dma_poll=1 active.")
+                # Inspect actual hardware MSI vector count
+                bound_pci = list(Path(f"/sys/bus/pci/drivers/{mod}").glob("0000:*"))
+                if bound_pci:
+                    dev_pci_name = bound_pci[0].name
+                    msi_dir = Path(f"/sys/bus/pci/devices/{dev_pci_name}/msi_irqs")
+                    if msi_dir.exists():
+                        num_irqs = len(list(msi_dir.iterdir()))
+                        if num_irqs == 1:
+                            print(f"  [OK] Hardware MSI vector count: 1 on {dev_pci_name} (single-MSI mode).")
+                        else:
+                            print(f"  [OK] Hardware MSI vector count: {num_irqs} on {dev_pci_name} (native multi-MSI active).")
+                break
         except Exception as e:
-            print(f"[KERNEL STATUS] Could not read /sys/module/metis: {e}")
+            print(f"[KERNEL STATUS] Could not read /sys/module/{{axelera_aipu,metis}}: {e}")
 
     def ensure_device_ready(self, force: bool = False) -> bool:
         """Checks if the Metis AIPU is ready. Ensures PCIe ASPM is disabled, single_msi=1 and
@@ -256,7 +289,7 @@ class HardwareWatchdog:
             if env_poll in ("0", "1"):
                 params_to_set.append(("dma_poll", env_poll))
 
-            for mod in ("metis", "axl"):
+            for mod in AXELERA_DRIVER_MODULES:
                 for param, val in params_to_set:
                     p = Path(f"/sys/module/{mod}/parameters/{param}")
                     if p.exists():
@@ -267,13 +300,13 @@ class HardwareWatchdog:
                             pass
 
             # 4. Check device nodes in /dev and PCIe driver binding
-            metis_devs = sorted(glob.glob("/dev/metis*") + glob.glob("/dev/axl*"))
-            bound_pci = list(Path("/sys/bus/pci/drivers/metis").glob("0000:*")) + list(Path("/sys/bus/pci/drivers/axl").glob("0000:*"))
+            metis_devs = find_aipu_device_nodes()
+            bound_pci = find_bound_aipu_pci_devices()
             dev_missing = (len(metis_devs) == 0) or (len(bound_pci) == 0)
 
             # If device node or driver binding is missing, trigger safe PCIe endpoint remove and rescan
             if dev_missing:
-                print("[METIS HW] Device node (/dev/metis*) or driver binding missing; recovering PCIe endpoint...")
+                print("[METIS HW] Device node (/dev/metis* or /dev/axelera*) or driver binding missing; recovering PCIe endpoint...")
                 # 4a. Safely remove wedged Axelera endpoint from sysfs BEFORE rescanning
                 # This prevents the kernel PCIe rescan from hanging (>10s timeout) on unresponsive hardware registers
                 for pci_dev in Path("/sys/bus/pci/devices").glob("0000:*"):
@@ -298,12 +331,16 @@ class HardwareWatchdog:
                                capture_output=True, text=True, timeout=2)
 
                 # Re-check device nodes and driver binding
-                metis_devs = sorted(glob.glob("/dev/metis*") + glob.glob("/dev/axl*"))
-                bound_pci = list(Path("/sys/bus/pci/drivers/metis").glob("0000:*")) + list(Path("/sys/bus/pci/drivers/axl").glob("0000:*"))
+                metis_devs = find_aipu_device_nodes()
+                bound_pci = find_bound_aipu_pci_devices()
 
                 # If still not bound, search for Axelera PCIe vendor ID 0x1f9d and bind
                 if not bound_pci:
-                    driver_cand = "axl" if (Path("/sys/bus/pci/drivers/axl").exists() or Path("/sys/module/axl").exists()) else "metis"
+                    driver_cand = next(
+                        (m for m in AXELERA_DRIVER_MODULES
+                         if Path(f"/sys/bus/pci/drivers/{m}").exists() or Path(f"/sys/module/{m}").exists()),
+                        "axelera_aipu",
+                    )
                     for pci_dev in Path("/sys/bus/pci/devices").glob("0000:*"):
                         v_file = pci_dev / "vendor"
                         if v_file.exists():
@@ -316,8 +353,8 @@ class HardwareWatchdog:
                                     break
                             except Exception:
                                 pass
-                    metis_devs = sorted(glob.glob("/dev/metis*") + glob.glob("/dev/axl*"))
-                    bound_pci = list(Path("/sys/bus/pci/drivers/metis").glob("0000:*")) + list(Path("/sys/bus/pci/drivers/axl").glob("0000:*"))
+                    metis_devs = find_aipu_device_nodes()
+                    bound_pci = find_bound_aipu_pci_devices()
 
                 if metis_devs:
                     print(f"[METIS HW] Metis PCIe device restored: {metis_devs}")
@@ -525,7 +562,7 @@ class HardwareWatchdog:
         """Queries dmesg for recent entries related to metis, uio, pcie, or dma."""
         lines = self.get_dmesg_tail(50)
         new_events = []
-        pattern = re.compile(r"(metis|uio|pcie|dma|rockchip-pcie|aer|interrupt|msi|timeout|error|fail)", re.IGNORECASE)
+        pattern = re.compile(r"(axelera_aipu|axelera|metis|axl|uio|pcie|dma|rockchip-pcie|aer|interrupt|msi|timeout|error|fail)", re.IGNORECASE)
         for line in lines:
             line_str = line.strip()
             if line_str and line_str not in self._last_dmesg_seen:
@@ -617,8 +654,9 @@ class HardwareWatchdog:
                             else:
                                 print("  (No new kernel dmesg messages)")
 
-                            # Check device node
-                            if not os.path.exists("/dev/metis-0:1:0"):
-                                print("  [CRITICAL] /dev/metis-0:1:0 device node has DISAPPEARED!")
+                            # Check device node (supports SDK 1.10+ /dev/metis-0-1-0, /dev/axelera*, and legacy /dev/metis-0:1:0)
+                            active_nodes = find_aipu_device_nodes()
+                            if not active_nodes:
+                                print("  [CRITICAL] Axelera/Metis device node (/dev/metis* or /dev/axelera*) has DISAPPEARED!")
                             else:
-                                print("  /dev/metis-0:1:0 is present in /dev.")
+                                print(f"  Active Metis device node(s) in /dev: {', '.join(active_nodes)}")

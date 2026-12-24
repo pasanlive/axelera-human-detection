@@ -145,43 +145,41 @@ def check_pcie() -> None:
 
 def check_metis_device() -> None:
     print_header("Axelera Metis Driver & Device Node Check")
-    devs = glob.glob("/dev/metis*")
+    devs = sorted(set(glob.glob("/dev/metis*") + glob.glob("/dev/axelera*") + glob.glob("/dev/axl*")))
     if not devs:
-        print("[ERROR] No /dev/metis* device nodes found!")
-        print("Check if metis kernel module is loaded: 'lsmod | grep -E \"metis|uio\"'")
+        print("[ERROR] No /dev/metis* or /dev/axelera* device nodes found!")
+        print("Check if driver kernel module is loaded: 'lsmod | grep -E \"axelera_aipu|metis|uio\"'")
     else:
         print(f"Detected Metis device nodes: {devs}")
         for d in devs:
             rc, out = run_cmd(["ls", "-la", d])
             print(f"  {out}")
 
-    # Check kernel driver module parameters
-    print("\nMetis Kernel Driver Parameters:")
-    for mod in ("metis", "axl"):
-        p_msi = Path(f"/sys/module/{mod}/parameters/single_msi")
-        if p_msi.exists():
-            msi_val = p_msi.read_text().strip()
-            print(f"  Module '{mod}': single_msi={msi_val}")
-            if msi_val == "0":
-                print("  [CRITICAL ALERT FOR RK3588]")
-                print("  single_msi=0 (Multi-MSI) is active. On Rockchip RK3588, multi-MSI causes")
-                print("  'Failed to wait for MSI 0: Connection timed out' after ~200 frames of streaming.")
-                print("  To fix, configure single_msi=1:")
-                print("    sudo sh -c 'echo -e \"options metis single_msi=1\\noptions axl single_msi=1\" > /etc/modprobe.d/metis.conf'")
-                print("    sudo modprobe -r metis axl && sudo modprobe metis single_msi=1")
-                print("    axdevice --reload-firmware")
-            else:
-                print("  [OK] single_msi=1 is active (safe for RK3588 MSI interrupt routing).")
-            break
+    # Check kernel driver module parameters (SDK 1.10+ axelera_aipu, legacy metis / axl)
+    print("\nAxelera/Metis Kernel Driver Parameters:")
+    for mod in ("axelera_aipu", "metis", "axl"):
+        mod_dir = Path(f"/sys/module/{mod}")
+        if not mod_dir.exists():
+            continue
+        p_ver = mod_dir / "version"
+        ver_str = f" v{p_ver.read_text().strip()}" if p_ver.exists() else ""
+        p_msi = mod_dir / "parameters" / "single_msi"
+        p_poll = mod_dir / "parameters" / "dma_poll"
+        msi_val = p_msi.read_text().strip() if p_msi.exists() else "n/a"
+        poll_val = p_poll.read_text().strip() if p_poll.exists() else "n/a"
+        print(f"  Module '{mod}'{ver_str}: single_msi={msi_val}, dma_poll={poll_val}")
+        break
 
     # Check axdevice CLI
-    rc_ax, out_ax = run_cmd(["axdevice", "-v"])
+    rc_ax, out_ax = run_cmd(["axdevice", "--verbose"])
+    if rc_ax != 0:
+        rc_ax, out_ax = run_cmd(["axdevice", "-v"])
     if rc_ax == 0:
         print("\naxdevice information:")
         for l in out_ax.splitlines()[:12]:
             print(f"  {l}")
     else:
-        print(f"[NOTE] 'axdevice -v' returned code {rc_ax} ({out_ax[:100]})")
+        print(f"[NOTE] 'axdevice' returned code {rc_ax} ({out_ax[:100]})")
 
     # Check for active processes holding the device
     print_header("Processes Accessing Metis Device")
@@ -193,17 +191,17 @@ def check_metis_device() -> None:
                 try:
                     for fd in os.listdir(fd_dir):
                         target = os.readlink(f"{fd_dir}/{fd}")
-                        if "metis" in target:
+                        if any(k in target for k in ("metis", "axelera", "axl")):
                             cmdline = open(f"/proc/{pid_entry}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="ignore").strip()
                             holders.append(f"PID {pid_entry} (fd {fd}): {cmdline or '(unknown)'}")
                 except Exception:
                     pass
     if holders:
-        print("Active processes locking /dev/metis*:")
+        print("Active processes locking Axelera/Metis device nodes:")
         for h in sorted(set(holders)):
             print(f"  {h}")
     else:
-        print("No processes currently locking /dev/metis-0:1:0.")
+        print("No processes currently locking /dev/metis* or /dev/axelera*.")
 
 
 def check_dmesg() -> None:
@@ -212,14 +210,14 @@ def check_dmesg() -> None:
     if rc != 0:
         rc, out = run_cmd(["dmesg"], timeout=3)
     if rc == 0 and out:
-        pattern = re.compile(r"(metis|uio|pcie|dma|rockchip-pcie|aer|msi|timeout|failed)", re.IGNORECASE)
+        pattern = re.compile(r"(axelera_aipu|axelera|metis|axl|uio|pcie|dma|rockchip-pcie|aer|msi|timeout|failed)", re.IGNORECASE)
         matches = [l for l in out.splitlines() if pattern.search(l)]
         if matches:
             print(f"Found {len(matches)} relevant kernel log lines. Recent entries:")
             for l in matches[-20:]:
                 print(f"  {l}")
         else:
-            print("No recent metis/uio/pcie error entries in dmesg.")
+            print("No recent axelera/metis/uio/pcie error entries in dmesg.")
     else:
         print("[NOTE] dmesg access restricted (run with sudo or check permissions).")
 
@@ -233,15 +231,20 @@ def check_compiled_models() -> None:
     found = False
     for b in build_dirs:
         if b.is_dir():
-            model_jsons = list(b.glob("**/model.json"))
-            if model_jsons:
+            artifacts = sorted(
+                set(b.glob("**/execution_plan.json"))
+                | set(b.glob("**/manifest.json"))
+                | set(b.glob("**/model.json"))
+                | set(b.glob("**/*.axm"))
+            )
+            if artifacts:
                 found = True
-                print(f"Found {len(model_jsons)} compiled models in {b}:")
-                for m in sorted(model_jsons):
+                print(f"Found {len(artifacts)} compiled model artifact(s) in {b}:")
+                for m in artifacts:
                     rel = m.relative_to(b)
                     print(f"  --> {rel} ({m.stat().st_size // 1024} KB)")
     if not found:
-        print("No compiled model.json files found in ~/voyager-sdk/build or ./build")
+        print("No compiled model artifacts (execution_plan.json / manifest.json / *.axm) found in ~/voyager-sdk/build or ./build")
 
 
 def main() -> None:

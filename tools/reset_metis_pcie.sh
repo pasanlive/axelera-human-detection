@@ -50,20 +50,18 @@ if command -v setpci >/dev/null 2>&1; then
     setpci -d 1f9d: CAP_EXP+0x10.b=0x00:0x03 2>/dev/null || true
 fi
 
-# 4. Configure persistent modprobe.d options and reload kernel driver module
-DMA_POLL="${DMA_POLL:-1}"
-echo "[4/6] Reloading driver module (enforcing single_msi=1, dma_poll=$DMA_POLL, irq_timeout=30)..."
-if [ -d /etc/modprobe.d ]; then
-    printf "options metis single_msi=1 dma_poll=%s irq_timeout=30 dma_timeout=10\noptions axl single_msi=1 dma_poll=%s irq_timeout=30 dma_timeout=10\n" "$DMA_POLL" "$DMA_POLL" > /etc/modprobe.d/metis.conf 2>/dev/null || true
-fi
+# 4. Reload kernel driver module (supports SDK 1.10+ axelera_aipu and legacy metis/axl)
+SINGLE_MSI="${SINGLE_MSI:-0}"
+DMA_POLL="${DMA_POLL:-0}"
+echo "[4/6] Reloading driver module (single_msi=$SINGLE_MSI, dma_poll=$DMA_POLL, irq_timeout=30)..."
 
-rmmod axl 2>/dev/null || rmmod axl_aipu 2>/dev/null || rmmod metis 2>/dev/null || true
+rmmod axelera_aipu 2>/dev/null || rmmod axl 2>/dev/null || rmmod axl_aipu 2>/dev/null || rmmod metis 2>/dev/null || true
 sleep 1
 
 # Try loading via modprobe or direct insmod
 MODULE_LOADED=0
-for mod in metis axl; do
-    if modprobe "$mod" single_msi=1 dma_poll="$DMA_POLL" irq_timeout=30 dma_timeout=10 2>/dev/null; then
+for mod in axelera_aipu metis axl; do
+    if modprobe "$mod" 2>/dev/null; then
         echo "      Successfully loaded $mod module via modprobe"
         MODULE_LOADED=1
         break
@@ -73,18 +71,18 @@ done
 if [ "$MODULE_LOADED" -eq 0 ]; then
     # Look for driver module compiled specifically for the currently running kernel: $(uname -r)
     CURR_KVER=$(uname -r)
-    KO_FILE=$(find "/lib/modules/$CURR_KVER" -name "metis.ko*" -o -name "axl*.ko*" 2>/dev/null | head -n 1)
+    KO_FILE=$(find "/lib/modules/$CURR_KVER" \( -name "axelera_aipu.ko*" -o -name "metis.ko*" -o -name "axl*.ko*" \) 2>/dev/null | head -n 1)
 
     # Fallback to general search if not found in current kernel tree
     if [ -z "$KO_FILE" ]; then
-        KO_FILE=$(find /lib/modules/ -path "*$CURR_KVER*" \( -name "metis.ko*" -o -name "axl*.ko*" \) 2>/dev/null | head -n 1)
+        KO_FILE=$(find /lib/modules/ -path "*$CURR_KVER*" \( -name "axelera_aipu.ko*" -o -name "metis.ko*" -o -name "axl*.ko*" \) 2>/dev/null | head -n 1)
     fi
 
     if [ -n "$KO_FILE" ] && [ -f "$KO_FILE" ]; then
         echo "      Loading module directly via insmod: $KO_FILE"
-        insmod "$KO_FILE" single_msi=1 dma_poll="$DMA_POLL" irq_timeout=30 dma_timeout=10 || true
+        insmod "$KO_FILE" || true
     else
-        echo "      [WARNING] Could not find metis.ko or axl.ko matching kernel $CURR_KVER in /lib/modules/"
+        echo "      [WARNING] Could not find axelera_aipu.ko, metis.ko, or axl.ko matching kernel $CURR_KVER in /lib/modules/"
     fi
 fi
 sleep 1
@@ -93,7 +91,7 @@ sleep 1
 if [ -n "$AXL_PCI" ]; then
     DRIVER_PATH="/sys/bus/pci/devices/$AXL_PCI/driver"
     if [ ! -e "$DRIVER_PATH" ]; then
-        for drv in metis axl; do
+        for drv in axelera_aipu metis axl; do
             if [ -d "/sys/bus/pci/drivers/$drv" ]; then
                 echo "      Binding $AXL_PCI to $drv driver..."
                 echo "$AXL_PCI" > "/sys/bus/pci/drivers/$drv/bind" 2>/dev/null || true
@@ -122,11 +120,11 @@ if [ -n "$AXL_PCI" ] && [ -d "/sys/bus/pci/devices/$AXL_PCI/msi_irqs" ]; then
 fi
 
 # Also check /proc/interrupts for allocated lines
-IRQ_LINES=$(grep -iE "metis|axl" /proc/interrupts 2>/dev/null | wc -l)
+IRQ_LINES=$(grep -iE "axelera|metis|axl" /proc/interrupts 2>/dev/null | wc -l)
 
 # Check module parameter
-MOD_MSI=$(cat /sys/module/metis/parameters/single_msi 2>/dev/null || cat /sys/module/axl/parameters/single_msi 2>/dev/null || echo "unknown")
-MOD_POLL=$(cat /sys/module/metis/parameters/dma_poll 2>/dev/null || cat /sys/module/axl/parameters/dma_poll 2>/dev/null || echo "unknown")
+MOD_MSI=$(cat /sys/module/axelera_aipu/parameters/single_msi 2>/dev/null || cat /sys/module/metis/parameters/single_msi 2>/dev/null || cat /sys/module/axl/parameters/single_msi 2>/dev/null || echo "n/a")
+MOD_POLL=$(cat /sys/module/axelera_aipu/parameters/dma_poll 2>/dev/null || cat /sys/module/metis/parameters/dma_poll 2>/dev/null || cat /sys/module/axl/parameters/dma_poll 2>/dev/null || echo "n/a")
 
 echo "      PCIe Device:      ${AXL_PCI:-unknown}"
 echo "      single_msi:       $MOD_MSI (dma_poll=$MOD_POLL)"
@@ -135,17 +133,11 @@ if [ "$NUM_MSI" -gt 0 ]; then
 fi
 echo "      /proc/interrupts: $IRQ_LINES active IRQ line(s)"
 
-if [ "$NUM_MSI" -eq 1 ] || [ "$IRQ_LINES" -eq 1 ] || [ "$MOD_MSI" = "1" ]; then
-    echo "      [SUCCESS] Metis driver active with single_msi=1 protection!"
-else
-    echo "      [WARNING] Detected $NUM_MSI MSI vectors / $IRQ_LINES IRQ lines."
-fi
-
 # Print dmesg driver status
 echo "      Recent driver kernel log:"
-dmesg 2>/dev/null | grep -iE "metis|axl" | tail -n 3 | sed 's/^/        /' || true
+dmesg 2>/dev/null | grep -iE "axelera|metis|axl" | tail -n 3 | sed 's/^/        /' || true
 
-ls -l /dev/metis* /dev/axl* 2>/dev/null || true
+ls -l /dev/metis* /dev/axelera* /dev/axl* 2>/dev/null || true
 
 # 6. Reset Metis AIPU firmware
 echo "[6/6] Reloading Metis AIPU firmware..."
