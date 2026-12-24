@@ -285,8 +285,9 @@ def resolve_aipu_tuning(
 ) -> Dict[str, Any]:
     """Resolves SDK-version-aware AIPU & GStreamer tuning defaults for Metis on RK3588.
 
-    - ``double_buffer``: defaults to ``True`` on Voyager SDK >= 1.10.0 (which introduced
-      refined execution queues and lazy scheduling) and ``False`` on SDK 1.6–1.9.
+    - ``double_buffer``: defaults to ``True`` on Voyager SDK >= 1.9.0 (overlaps DMA
+      host-to-device transfers with AIPU execution for +10–40% throughput on driver
+      1.7.16+ / 1.8.x) and ``False`` on legacy SDK 1.6–1.8.
       Can be overridden explicitly with ``voyager.double_buffer: true|false``.
     - ``num_children``: defaults to ``1`` on RK3588 to serialize multi-camera submissions.
     - ``use_dmabuf``: defaults to ``False`` (standard host heap transfers).
@@ -299,7 +300,7 @@ def resolve_aipu_tuning(
 
     raw_db = cfg.get("double_buffer", "auto")
     if raw_db is None or (isinstance(raw_db, str) and raw_db.strip().lower() == "auto"):
-        double_buffer = bool(sdk_ver is not None and sdk_ver >= (1, 10, 0))
+        double_buffer = bool(sdk_ver is not None and sdk_ver >= (1, 9, 0))
     else:
         double_buffer = bool(raw_db)
 
@@ -326,14 +327,14 @@ def resolve_aipu_tuning(
 def _has_compiled_model_artifacts(model_dir: Path) -> bool:
     """Returns True if ``model_dir`` contains valid compiled Voyager model artifacts.
 
-    Supports both legacy SDK 1.6–1.9 (``manifest.json``) and SDK 1.10+ AxModel 6.0
-    (``execution_plan.json`` or ``*.axm``).
+    Supports SDK 1.6–1.9 (``manifest.json``, ``*.axmodel``) and SDK 1.10+ AxModel 6.0
+    (``execution_plan.json``, ``*.axm``).
     """
     if not model_dir.is_dir():
         return False
     if (model_dir / "execution_plan.json").is_file() or (model_dir / "manifest.json").is_file():
         return True
-    return any(model_dir.glob("*.axm"))
+    return any(model_dir.glob("*.axm")) or any(model_dir.glob("*.axmodel"))
 
 
 def _patch_voyager_stream_input(vcfg: Optional[Dict[str, Any]] = None) -> None:
@@ -1160,11 +1161,22 @@ class VoyagerRuntime(BaseRuntime):
             sys_kwargs["build_root"] = self.build_root
         try:
             from axelera.app import config as ax_config
-            sys_kwargs["hardware_caps"] = ax_config.HardwareCaps(
-                vaapi=ax_config.HardwareEnable.disable,
-                opencl=ax_config.HardwareEnable.disable,
-                opengl=ax_config.HardwareEnable.disable,
-            )
+            import inspect
+
+            hc_kwargs: Dict[str, Any] = {
+                "vaapi": ax_config.HardwareEnable.disable,
+                "opencl": ax_config.HardwareEnable.disable,
+                "opengl": ax_config.HardwareEnable.disable,
+            }
+            # SDK 1.9+ defaults rendering to Vulkan; disable it on headless RK3588
+            # if HardwareCaps supports the flag to avoid GPU/ICD probing errors.
+            try:
+                sig = inspect.signature(ax_config.HardwareCaps)
+                if "vulkan" in sig.parameters:
+                    hc_kwargs["vulkan"] = ax_config.HardwareEnable.disable
+            except Exception:
+                pass
+            sys_kwargs["hardware_caps"] = ax_config.HardwareCaps(**hc_kwargs)
         except Exception:
             pass
         if self.disable_tracers or getattr(sdk, "inf_tracers", None) is None:

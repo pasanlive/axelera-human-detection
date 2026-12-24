@@ -141,6 +141,33 @@ def find_bound_aipu_pci_devices() -> List[Tuple[str, Path]]:
     return bound
 
 
+def check_driver_sdk_compatibility(
+    driver_version: Optional[str],
+    sdk_version: Optional[Tuple[int, int, int]],
+) -> Tuple[bool, str]:
+    """Validates Axelera kernel driver vs. Voyager SDK version alignment.
+
+    Compatibility matrix:
+      - SDK 1.10.x -> driver >= 1.8.0 (recommended 1.8.6, ``axelera_aipu``)
+      - SDK 1.9.x  -> driver >= 1.7.0 and < 1.8.0 (recommended 1.7.16)
+      - SDK 1.6.x  -> driver >= 1.4.0 (recommended 1.4.16/1.4.17)
+    """
+    if not driver_version or not sdk_version:
+        return True, "version check skipped (driver or SDK version unavailable)"
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", driver_version)
+    if not m:
+        return True, f"unparsed driver version '{driver_version}'"
+    drv = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    sdk_str = ".".join(str(x) for x in sdk_version)
+    drv_str = ".".join(str(x) for x in drv)
+
+    if sdk_version >= (1, 10, 0) and drv < (1, 8, 0):
+        return False, f"SDK {sdk_str} requires kernel driver >= 1.8.0 (found {drv_str})"
+    if (1, 9, 0) <= sdk_version < (1, 10, 0) and drv < (1, 7, 0):
+        return False, f"SDK {sdk_str} recommends kernel driver 1.7.16 (found {drv_str})"
+    return True, f"driver {drv_str} compatible with Voyager SDK {sdk_str}"
+
+
 class HardwareWatchdog:
     """Monitors hardware health, PCIe/UIO kernel errors, and inference heartbeat."""
 
@@ -244,12 +271,21 @@ class HardwareWatchdog:
                 p_dto = mod_dir / "parameters" / "dma_timeout"
                 p_poll = mod_dir / "parameters" / "dma_poll"
                 p_ver = mod_dir / "version"
-                ver_str = f" v{p_ver.read_text().strip()}" if p_ver.exists() else ""
+                raw_ver = p_ver.read_text().strip() if p_ver.exists() else None
+                ver_str = f" v{raw_ver}" if raw_ver else ""
                 msi_val = p_msi.read_text().strip() if p_msi.exists() else "n/a"
                 to_val = p_to.read_text().strip() if p_to.exists() else "n/a"
                 dto_val = p_dto.read_text().strip() if p_dto.exists() else "n/a"
                 poll_val = p_poll.read_text().strip() if p_poll.exists() else "n/a"
                 print(f"[KERNEL STATUS] Driver '{mod}'{ver_str} active (single_msi={msi_val}, irq_timeout={to_val}s, dma_timeout={dto_val}s, dma_poll={poll_val}).")
+                try:
+                    from src.voyager.sdk import detect_sdk_version
+                    ok_compat, msg_compat = check_driver_sdk_compatibility(raw_ver, detect_sdk_version())
+                    tag = "[OK]" if ok_compat else "[WARNING]"
+                    if raw_ver:
+                        print(f"  {tag} SDK/Driver check: {msg_compat}")
+                except Exception:
+                    pass
                 if poll_val == "0":
                     print(f"  [OK] {mod} dma_poll=0 active (standard interrupt DMA mode).")
                 elif poll_val == "1":

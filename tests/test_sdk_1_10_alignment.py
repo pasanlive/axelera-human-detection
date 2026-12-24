@@ -7,7 +7,11 @@ from unittest.mock import patch
 
 import yaml
 
-from src.utils.hw_diag import AXELERA_DRIVER_MODULES, find_aipu_device_nodes
+from src.utils.hw_diag import (
+    AXELERA_DRIVER_MODULES,
+    check_driver_sdk_compatibility,
+    find_aipu_device_nodes,
+)
 from src.voyager.network_builder import NetworkSpec
 from src.voyager.sdk import parse_sdk_version
 from src.voyager.stream_runtime import (
@@ -27,23 +31,39 @@ def test_parse_sdk_version():
 
 
 def test_resolve_aipu_tuning_sdk_version_aware():
-    t_110 = resolve_aipu_tuning({"double_buffer": "auto", "num_children": "auto"}, sdk_ver=(1, 10, 0))
+    t_19 = resolve_aipu_tuning({"double_buffer": "auto", "num_children": "auto"}, sdk_ver=(1, 9, 0))
+    assert t_19["double_buffer"] is True
+    assert t_19["num_children"] == 1
+    assert t_19["use_dmabuf"] is False
+    assert t_19["disable_opencl"] is True
+
+    t_110 = resolve_aipu_tuning({"double_buffer": "auto"}, sdk_ver=(1, 10, 0))
     assert t_110["double_buffer"] is True
-    assert t_110["num_children"] == 1
-    assert t_110["use_dmabuf"] is False
-    assert t_110["disable_opencl"] is True
 
     t_16 = resolve_aipu_tuning({"double_buffer": "auto"}, sdk_ver=(1, 6, 0))
     assert t_16["double_buffer"] is False
 
     t_override = resolve_aipu_tuning(
         {"double_buffer": False, "num_children": 2, "use_dmabuf": True, "disable_opencl": False},
-        sdk_ver=(1, 10, 0),
+        sdk_ver=(1, 9, 0),
     )
     assert t_override["double_buffer"] is False
     assert t_override["num_children"] == 2
     assert t_override["use_dmabuf"] is True
     assert t_override["disable_opencl"] is False
+
+
+def test_driver_sdk_compatibility_matrix():
+    ok, _ = check_driver_sdk_compatibility("1.7.16", (1, 9, 0))
+    assert ok is True
+
+    ok_bad, msg = check_driver_sdk_compatibility("1.7.16", (1, 10, 0))
+    assert ok_bad is False
+    assert "1.8.0" in msg
+
+    ok_old, msg_old = check_driver_sdk_compatibility("1.4.16", (1, 9, 0))
+    assert ok_old is False
+    assert "1.7.16" in msg_old
 
 
 def test_compiled_model_artifacts_axmodel6_and_legacy(tmp_path: Path):
@@ -59,11 +79,16 @@ def test_compiled_model_artifacts_axmodel6_and_legacy(tmp_path: Path):
     (d_plan / "execution_plan.json").write_text("{}")
     assert _has_compiled_model_artifacts(d_plan) is True
 
-    # SDK 1.10.0 .axm archive
+    # SDK 1.9 / 1.10 .axm & .axmodel archives
     d_axm = tmp_path / "axm6_bin"
     d_axm.mkdir()
     (d_axm / "model.axm").write_bytes(b"AXM6")
     assert _has_compiled_model_artifacts(d_axm) is True
+
+    d_axmodel = tmp_path / "axmodel_bin"
+    d_axmodel.mkdir()
+    (d_axmodel / "model.axmodel").write_bytes(b"AXM")
+    assert _has_compiled_model_artifacts(d_axmodel) is True
 
     # Empty dir
     d_empty = tmp_path / "empty"

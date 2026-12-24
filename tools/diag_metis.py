@@ -236,6 +236,7 @@ def check_compiled_models() -> None:
                 | set(b.glob("**/manifest.json"))
                 | set(b.glob("**/model.json"))
                 | set(b.glob("**/*.axm"))
+                | set(b.glob("**/*.axmodel"))
             )
             if artifacts:
                 found = True
