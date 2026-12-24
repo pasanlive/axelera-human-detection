@@ -153,11 +153,9 @@ class HardwareWatchdog:
                 else:
                     print(f"[PCIe STATUS] Linux PCIe ASPM policy is '{curr_pol}'.")
 
-            # Force Link Control register ASPM bits to 0x0000 (disabled) at startup
-            subprocess.run(["sudo", "-n", "setpci", "-s", "00:00.0", "CAP_EXP+0x10.w=0x0000"],
-                           capture_output=True, text=True, timeout=2)
-            subprocess.run(["sudo", "-n", "setpci", "-d", "1f9d:", "CAP_EXP+0x10.w=0x0000"],
-                           capture_output=True, text=True, timeout=2)
+            # NOTE: Never write raw 0x0000 to CAP_EXP+0x10.w via setpci — that clears
+            # Common Clock Configuration (CommClk+) and other Link Control bits without
+            # retraining the PCIe link. Use Linux sysfs ASPM controls below instead.
 
             # Prevent PCIe root and Metis endpoints from entering D3cold, ASPM L1/L0s, or runtime sleep
             subprocess.run(["sudo", "-n", "sh", "-c",
@@ -295,8 +293,8 @@ class HardwareWatchdog:
                 subprocess.run(["sudo", "-n", "sh", "-c", "echo 1 > /sys/bus/pci/rescan 2>/dev/null"], capture_output=True, timeout=5)
                 time.sleep(0.5)
 
-                # 4c. Immediately disable ASPM on discovered Axelera endpoint
-                subprocess.run(["sudo", "-n", "setpci", "-d", "1f9d:", "CAP_EXP+0x10.w=0x0000"],
+                # 4c. Disable ASPM bits ONLY (masked 0x03) without clearing CommClk or RCB bits
+                subprocess.run(["sudo", "-n", "setpci", "-d", "1f9d:", "CAP_EXP+0x10.b=0x00:0x03"],
                                capture_output=True, text=True, timeout=2)
 
                 # Re-check device nodes and driver binding

@@ -127,8 +127,8 @@ def check_pcie() -> None:
             if os.geteuid() == 0:
                 print("\n  [AUTO-FIX] Root detected. Disabling PCIe ASPM across bus...")
                 run_cmd(["sh", "-c", "echo performance > /sys/module/pcie_aspm/parameters/policy"])
-                run_cmd(["setpci", "-s", "00:00.0", "CAP_EXP+0x10.w=0x0000"])
-                rc_fix, out_fix = run_cmd(["setpci", "-d", "1f9d:", "CAP_EXP+0x10.w=0x0000"])
+                run_cmd(["setpci", "-s", "00:00.0", "CAP_EXP+0x10.b=0x00:0x03"])
+                rc_fix, out_fix = run_cmd(["setpci", "-d", "1f9d:", "CAP_EXP+0x10.b=0x00:0x03"])
                 if rc_fix == 0:
                     print("  [SUCCESS] Disabled ASPM on Root Port (00:00.0) + Metis (1f9d:) + kernel policy!")
                 else:
@@ -136,8 +136,8 @@ def check_pcie() -> None:
             else:
                 print("  Recommendation: Disable PCIe ASPM via:")
                 print("    sudo sh -c 'echo performance > /sys/module/pcie_aspm/parameters/policy'")
-                print("    sudo setpci -s 00:00.0 CAP_EXP+0x10.w=0x0000")
-                print("    sudo setpci -d 1f9d: CAP_EXP+0x10.w=0x0000")
+                print("    sudo setpci -s 00:00.0 CAP_EXP+0x10.b=0x00:0x03")
+                print("    sudo setpci -d 1f9d: CAP_EXP+0x10.b=0x00:0x03")
     elif "Capabilities:" not in out:
         print("\n  [NOTE] PCIe Capabilities are hidden by non-root permissions.")
         print("  Run with sudo to view detailed ASPM power states: 'sudo python tools/diag_metis.py'")
@@ -263,7 +263,7 @@ def main() -> None:
 
     if args.fix_aspm:
         print_header("Disabling PCIe ASPM on Axelera Device")
-        rc, out = run_cmd(["setpci", "-d", "1f9d:", "CAP_EXP+0x10.w=0x0000"])
+        rc, out = run_cmd(["setpci", "-d", "1f9d:", "CAP_EXP+0x10.b=0x00:0x03"])
         print(f"setpci result: code={rc} output={out}")
 
     print_header("Diagnostic Complete")

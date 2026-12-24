@@ -46,7 +46,8 @@ sleep 1
 
 # Disable PCIe ASPM on Axelera device to prevent L0s/L1 interrupt drops
 if command -v setpci >/dev/null 2>&1; then
-    setpci -d 1f9d: CAP_EXP+0x10.w=0x0000 2>/dev/null || true
+    # Mask bits 1:0 (ASPM only) so Common Clock Configuration (bit 6) is preserved
+    setpci -d 1f9d: CAP_EXP+0x10.b=0x00:0x03 2>/dev/null || true
 fi
 
 # 4. Configure persistent modprobe.d options and reload kernel driver module
