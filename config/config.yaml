@@ -98,7 +98,7 @@ voyager:
   disable_tracers: true # Disables background axtrace processes to eliminate concurrent /dev/metis* PCIe access
   low_latency: false
   patch_voyager_input: true
-  double_buffer: auto # 'auto' enables double_buffer on Voyager SDK >= 1.9.0 (+10-40% throughput) and disables on <= 1.8.x (or explicit true/false)
+  double_buffer: false # Keep false for RK3588 RTSP stability (avoids GStreamer preroll stall with num_children=1; set true to test DMA pipelining)
   num_children: auto # 'auto' uses 1 dedicated worker thread per model on RK3588 (or explicit integer >= 1)
   use_dmabuf: false # Keep false on RK3588 for host-heap transfer stability
   disable_opencl: true # Disables Mali OpenCL to prevent unified memory contention with Metis AIPU

@@ -285,11 +285,12 @@ def resolve_aipu_tuning(
 ) -> Dict[str, Any]:
     """Resolves SDK-version-aware AIPU & GStreamer tuning defaults for Metis on RK3588.
 
-    - ``double_buffer``: defaults to ``True`` on Voyager SDK >= 1.9.0 (overlaps DMA
-      host-to-device transfers with AIPU execution for +10–40% throughput on driver
-      1.7.16+ / 1.8.x) and ``False`` on legacy SDK 1.6–1.8.
-      Can be overridden explicitly with ``voyager.double_buffer: true|false``.
+    - ``double_buffer``: defaults to ``False`` (synchronous single-buffer mode avoids
+      GStreamer preroll stalls and frame-1 aborts when paired with ``num_children=1``
+      and ``mppvideodec``). Can be opted into explicitly via ``voyager.double_buffer: true``.
     - ``num_children``: defaults to ``1`` on RK3588 to serialize multi-camera submissions.
+    - ``queue_max_buffers``: ``3`` when ``double_buffer=True`` (so preroll never deadlocks),
+      otherwise ``1`` (leaky downstream queue prevents AIPU backlog).
     - ``use_dmabuf``: defaults to ``False`` (standard host heap transfers).
     - ``disable_opencl``: defaults to ``True`` to avoid Mali GPU unified memory contention.
     """
@@ -300,7 +301,7 @@ def resolve_aipu_tuning(
 
     raw_db = cfg.get("double_buffer", "auto")
     if raw_db is None or (isinstance(raw_db, str) and raw_db.strip().lower() == "auto"):
-        double_buffer = bool(sdk_ver is not None and sdk_ver >= (1, 9, 0))
+        double_buffer = False
     else:
         double_buffer = bool(raw_db)
 
@@ -315,10 +316,12 @@ def resolve_aipu_tuning(
 
     use_dmabuf = bool(cfg.get("use_dmabuf", False))
     disable_opencl = bool(cfg.get("disable_opencl", True))
+    queue_max_buffers = 3 if double_buffer else 1
     return {
         "sdk_version": sdk_ver,
         "double_buffer": double_buffer,
         "num_children": num_children,
+        "queue_max_buffers": queue_max_buffers,
         "use_dmabuf": use_dmabuf,
         "disable_opencl": disable_opencl,
     }
@@ -360,6 +363,7 @@ def _patch_voyager_stream_input(vcfg: Optional[Dict[str, Any]] = None) -> None:
     tuning = resolve_aipu_tuning(vcfg)
     double_buffer = tuning["double_buffer"]
     num_children = tuning["num_children"]
+    queue_max_buffers = tuning["queue_max_buffers"]
     use_dmabuf = tuning["use_dmabuf"]
     disable_opencl = tuning["disable_opencl"]
     sdk_ver = tuning["sdk_version"]
@@ -367,7 +371,7 @@ def _patch_voyager_stream_input(vcfg: Optional[Dict[str, Any]] = None) -> None:
     print(
         f"[VOYAGER SDK] Detected SDK v{ver_label} | tuning: "
         f"double_buffer={double_buffer}, num_children={num_children}, "
-        f"dmabuf={use_dmabuf}, disable_opencl={disable_opencl}"
+        f"queue_max_buffers={queue_max_buffers}, dmabuf={use_dmabuf}, disable_opencl={disable_opencl}"
     )
 
     # Optimize Voyager runtime environment for embedded Rockchip RK3588 + Metis PCIe:
@@ -399,11 +403,11 @@ def _patch_voyager_stream_input(vcfg: Optional[Dict[str, Any]] = None) -> None:
         if _orig_builder_queue is not None:
             def patched_builder_queue(self: Any, props: Any = None, **kwargs: Any) -> None:
                 p = dict(props or {})
-                p.setdefault("max-size-buffers", 1)
+                p.setdefault("max-size-buffers", queue_max_buffers)
                 p.setdefault("max-size-time", 0)
                 p.setdefault("max-size-bytes", 0)
                 p.setdefault("leaky", 2)
-                kwargs.setdefault("max-size-buffers", 1)
+                kwargs.setdefault("max-size-buffers", queue_max_buffers)
                 kwargs.setdefault("max-size-time", 0)
                 kwargs.setdefault("max-size-bytes", 0)
                 kwargs.setdefault("leaky", 2)
@@ -435,12 +439,10 @@ def _patch_voyager_stream_input(vcfg: Optional[Dict[str, Any]] = None) -> None:
                 element.setdefault("skip-to-first", True)
 
             elif inst == "queue":
-                # Leaky downstream queue with max-size-buffers=1:
-                # Allows smooth GStreamer preroll while strictly preventing queue buildup (>1 frame)
-                # before Metis AIPU. If latency temporarily spikes during complex multi-object frames,
-                # older incoming frames are dropped upstream, preventing Level-Zero command list
-                # backlog and eliminating wait kernel timeout (-1301) and command list overflow (-1402).
-                element["max-size-buffers"] = 1
+                # Leaky downstream queue:
+                # max-size-buffers=1 (or 3 when double_buffer=True) prevents backlog buildup
+                # before Metis AIPU without deadlocking GStreamer preroll.
+                element["max-size-buffers"] = queue_max_buffers
                 element["max-size-bytes"] = 0
                 element["max-size-time"] = 0
                 element["leaky"] = 2
@@ -650,7 +652,7 @@ def _patch_voyager_stream_input(vcfg: Optional[Dict[str, Any]] = None) -> None:
                 # older decoded frames are dropped gracefully upstream without corrupting video or
                 # overwhelming Metis command queues (-1402) or triggering wait kernel timeouts (-1301).
                 for prop_name, prop_val in [
-                    ("max-size-buffers", 1),
+                    ("max-size-buffers", queue_max_buffers),
                     ("max-size-bytes", 0),
                     ("max-size-time", 0),
                 ]:

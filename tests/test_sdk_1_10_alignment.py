@@ -32,22 +32,22 @@ def test_parse_sdk_version():
 
 def test_resolve_aipu_tuning_sdk_version_aware():
     t_19 = resolve_aipu_tuning({"double_buffer": "auto", "num_children": "auto"}, sdk_ver=(1, 9, 0))
-    assert t_19["double_buffer"] is True
+    assert t_19["double_buffer"] is False
     assert t_19["num_children"] == 1
+    assert t_19["queue_max_buffers"] == 1
     assert t_19["use_dmabuf"] is False
     assert t_19["disable_opencl"] is True
 
     t_110 = resolve_aipu_tuning({"double_buffer": "auto"}, sdk_ver=(1, 10, 0))
-    assert t_110["double_buffer"] is True
-
-    t_16 = resolve_aipu_tuning({"double_buffer": "auto"}, sdk_ver=(1, 6, 0))
-    assert t_16["double_buffer"] is False
+    assert t_110["double_buffer"] is False
+    assert t_110["queue_max_buffers"] == 1
 
     t_override = resolve_aipu_tuning(
-        {"double_buffer": False, "num_children": 2, "use_dmabuf": True, "disable_opencl": False},
+        {"double_buffer": True, "num_children": 2, "use_dmabuf": True, "disable_opencl": False},
         sdk_ver=(1, 9, 0),
     )
-    assert t_override["double_buffer"] is False
+    assert t_override["double_buffer"] is True
+    assert t_override["queue_max_buffers"] == 3
     assert t_override["num_children"] == 2
     assert t_override["use_dmabuf"] is True
     assert t_override["disable_opencl"] is False
